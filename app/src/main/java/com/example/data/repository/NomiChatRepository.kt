@@ -135,12 +135,21 @@ class NomiChatRepository(
             rotationDegrees = rotationDegrees
         )
         res.onSuccess { storyId ->
+            val profile = store.getAccountSnapshot(userId)
+            val handle = profile?.username?.ifBlank { resolveHandle(userId) } ?: resolveHandle(userId)
+            val displayName = profile?.displayName?.ifBlank { handle } ?: handle
+            val authorPhoto = profile?.photoData
+
             wsManager.sendOrQueue(
                 eventType = WsEventType.STORY_POST,
                 userId = userId,
                 payload = JSONObject().apply {
                     put("storyId", storyId)
                     put("userId", userId)
+                    put("authorUid", userId)
+                    put("authorUsername", handle)
+                    put("authorName", displayName)
+                    if (authorPhoto != null) put("authorPhotoData", authorPhoto) else put("authorPhotoData", JSONObject.NULL)
                     put("mediaType", mediaType)
                     put("caption", caption)
                     put("storyFont", storyFont)
@@ -153,6 +162,7 @@ class NomiChatRepository(
                     put("cropMode", cropMode)
                     put("rotationDegrees", rotationDegrees)
                     put("mediaData", mediaData)
+                    put("createdAtMs", System.currentTimeMillis())
                 },
                 dedupeKey = "story_$storyId"
             )
@@ -163,12 +173,28 @@ class NomiChatRepository(
     override suspend fun recordStoryView(userId: String, storyId: String): Result<Unit> {
         val res = store.recordStoryView(userId, storyId)
         if (res.isSuccess && storyId.isNotBlank()) {
+            val profile = store.getAccountSnapshot(userId)
+            val handle = profile?.username?.ifBlank { resolveHandle(userId) } ?: resolveHandle(userId)
+            val displayName = profile?.displayName?.ifBlank { handle } ?: handle
+            val photoData = profile?.photoData
+            val story = store.getStoryById(storyId)
+            val storyOwnerUid = story?.userId.orEmpty()
+            val storyOwnerUsername = story?.authorUsername.orEmpty()
+
             wsManager.sendOrQueue(
                 eventType = WsEventType.STORY_VIEW,
                 userId = userId,
                 payload = JSONObject().apply {
                     put("storyId", storyId)
                     put("viewerUid", userId)
+                    put("viewerUsername", handle)
+                    put("viewerName", displayName)
+                    if (photoData != null) put("viewerPhotoData", photoData) else put("viewerPhotoData", JSONObject.NULL)
+                    put("viewedAtMs", System.currentTimeMillis())
+                    put("to", storyOwnerUid.ifBlank { storyOwnerUsername })
+                    put("target", storyOwnerUid.ifBlank { storyOwnerUsername })
+                    put("recipientUserId", storyOwnerUid)
+                    put("recipientUsername", storyOwnerUsername)
                 },
                 dedupeKey = "story_view_${userId}_$storyId"
             )
@@ -184,14 +210,25 @@ class NomiChatRepository(
     ): Result<Unit> {
         val res = store.reactToStory(userId, storyId, liked, reactionEmoji)
         if (res.isSuccess && storyId.isNotBlank()) {
+            val profile = store.getAccountSnapshot(userId)
+            val handle = profile?.username?.ifBlank { resolveHandle(userId) } ?: resolveHandle(userId)
+            val story = store.getStoryById(storyId)
+            val storyOwnerUid = story?.userId.orEmpty()
+            val storyOwnerUsername = story?.authorUsername.orEmpty()
+
             wsManager.sendOrQueue(
                 eventType = WsEventType.STORY_REACT,
                 userId = userId,
                 payload = JSONObject().apply {
                     put("storyId", storyId)
                     put("viewerUid", userId)
+                    put("viewerUsername", handle)
                     if (liked != null) put("liked", liked)
                     if (reactionEmoji != null) put("reactionEmoji", reactionEmoji)
+                    put("to", storyOwnerUid.ifBlank { storyOwnerUsername })
+                    put("target", storyOwnerUid.ifBlank { storyOwnerUsername })
+                    put("recipientUserId", storyOwnerUid)
+                    put("recipientUsername", storyOwnerUsername)
                 },
                 dedupeKey = "story_react_${userId}_$storyId"
             )
@@ -573,6 +610,7 @@ class NomiChatRepository(
             val senderProfile = store.getAccountSnapshot(userId)
             val senderHandle = senderProfile?.username?.ifBlank { resolveHandle(userId) } ?: resolveHandle(userId)
             val payload = JSONObject().apply {
+                val peerTarget = thread?.peerUid.orEmpty().ifBlank { thread?.username.orEmpty() }
                 put("senderUserId", userId)
                 put("senderUsername", senderHandle)
                 put("senderDisplayName", senderProfile?.displayName?.ifBlank { senderHandle } ?: senderHandle)
@@ -581,6 +619,12 @@ class NomiChatRepository(
                 put("senderBannerData", senderProfile?.bannerData ?: JSONObject.NULL)
                 put("recipientUserId", thread?.peerUid.orEmpty())
                 put("recipientUsername", thread?.username.orEmpty())
+                put("to", peerTarget)
+                put("target", peerTarget)
+                put("recipient", thread?.username.orEmpty().ifBlank { thread?.peerUid.orEmpty() })
+                put("from", senderHandle.ifBlank { userId })
+                put("sender", senderHandle.ifBlank { userId })
+                put("roomId", "chat_${listOf(userId, peerTarget).filter { it.isNotBlank() }.sorted().joinToString("_")}")
                 put("senderContactId", contactId)
                 put("contactId", contactId)
                 put("senderMessageId", sentMsg?.id.orEmpty())
@@ -610,8 +654,10 @@ class NomiChatRepository(
         contactId: String,
         messageId: String
     ): Result<Unit> {
+        val thread = store.getThreadSnapshot(userId, contactId)
         val res = store.deleteMessage(userId, contactId, messageId)
         if (res.isSuccess) {
+            val peerTarget = thread?.peerUid.orEmpty().ifBlank { thread?.username.orEmpty() }
             wsManager.sendOrQueue(
                 eventType = WsEventType.MESSAGE_DELETE,
                 userId = userId,
@@ -619,6 +665,12 @@ class NomiChatRepository(
                     put("userId", userId)
                     put("contactId", contactId)
                     put("messageId", messageId)
+                    if (peerTarget.isNotBlank()) {
+                        put("to", peerTarget)
+                        put("target", peerTarget)
+                        put("recipientUserId", thread?.peerUid.orEmpty())
+                        put("recipientUsername", thread?.username.orEmpty())
+                    }
                 },
                 dedupeKey = "del_msg_$messageId"
             )
@@ -634,14 +686,28 @@ class NomiChatRepository(
                 when (envelope.type) {
                     WsEventType.MESSAGE_SEND -> {
                         val recipient = envelope.payload.optString("recipientUserId")
+                            .ifBlank { envelope.payload.optString("to") }
+                            .ifBlank { envelope.payload.optString("target") }
                         val recipientHandle = envelope.payload.optString("recipientUsername")
+                            .ifBlank { envelope.payload.optString("recipient") }
+                        val senderId = envelope.payload.optString("senderUserId")
+                            .ifBlank { envelope.payload.optString("from") }
+                            .ifBlank { envelope.payload.optString("sender") }
+                            .ifBlank { envelope.userId }
+                        val senderHandle = envelope.payload.optString("senderUsername")
+                            .ifBlank { envelope.payload.optString("from") }
+
+                        val isFromMe = (senderId.isNotBlank() && senderId == userId) ||
+                            (handle.isNotBlank() && senderHandle.equals(handle, ignoreCase = true))
+
                         val matchesSelf = recipient == userId ||
-                            (handle.isNotBlank() && recipientHandle.equals(handle, ignoreCase = true))
-                        if (matchesSelf && envelope.userId != userId) {
+                            (handle.isNotBlank() && recipientHandle.equals(handle, ignoreCase = true)) ||
+                            (recipient.isNotBlank() && (recipient.equals(handle, ignoreCase = true) || recipient == userId))
+
+                        if (matchesSelf && !isFromMe) {
                             store.applyIncomingRemoteMessage(envelope.payload)
-                            val senderId = envelope.payload.optString("senderUserId")
-                            val senderContactId = envelope.payload.optString("senderContactId")
-                            val senderMsgId = envelope.payload.optString("senderMessageId")
+                            val senderContactId = envelope.payload.optString("senderContactId", envelope.payload.optString("contactId"))
+                            val senderMsgId = envelope.payload.optString("senderMessageId", envelope.payload.optString("messageId"))
                             if (senderId.isNotBlank() && senderContactId.isNotBlank()) {
                                 wsManager.sendOrQueue(
                                     eventType = WsEventType.MESSAGE_RECEIPT,
@@ -651,11 +717,27 @@ class NomiChatRepository(
                                         put("contactId", senderContactId)
                                         put("messageId", senderMsgId)
                                         put("receiptStatus", MessageReceiptStatus.DELIVERED.key)
+                                        put("to", senderId)
                                     },
                                     dedupeKey = "delivered_${senderId}_$senderMsgId"
                                 )
                             }
                         }
+                    }
+                    WsEventType.STORY_VIEW -> {
+                        store.applyRemoteStoryView(envelope.payload)
+                    }
+                    WsEventType.STORY_REACT -> {
+                        store.applyRemoteStoryReaction(envelope.payload)
+                    }
+                    WsEventType.STORY_POST -> {
+                        val authorId = envelope.payload.optString("userId").ifBlank { envelope.payload.optString("authorUid") }
+                        if (authorId != userId) {
+                            store.applyRemoteStoryPost(envelope.payload)
+                        }
+                    }
+                    WsEventType.MESSAGE_DELETE -> {
+                        store.applyRemoteMessageDelete(envelope.payload)
                     }
                     WsEventType.MESSAGE_RECEIPT,
                     WsEventType.MESSAGE_DELIVERED -> {

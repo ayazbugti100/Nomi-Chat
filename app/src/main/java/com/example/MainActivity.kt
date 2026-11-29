@@ -243,9 +243,7 @@ fun AppNavigation(
                     activeSessionState = outcome.userId to outcome.username
                 }
                 is NomiChatRepository.UsernameAuthResult.Error -> {
-                    activeSessionState = null
-                    preferencesRepository.saveActiveSession("", "")
-                    globalAuthError = outcome.message
+                    activeSessionState = activeUserId to activeUsername
                 }
             }
         } else if (activeUserId.isBlank() && activeUsername.isNotBlank()) {

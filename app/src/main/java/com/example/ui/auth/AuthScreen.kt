@@ -191,57 +191,7 @@ fun AuthScreen(
         submittedAppealEval = null
     }
 
-    fun launchGoogleAuth(
-        targetName: String,
-        targetUsername: String,
-        targetDob: String,
-        mode: AuthFlowMode,
-        returningId: String
-    ) {
-        isLoading = true
-        clearError()
-        scope.launch {
-            try {
-                onSavePreferredIdentity(
-                    targetName,
-                    targetUsername,
-                    targetDob,
-                    mode,
-                    returningId
-                )
-                onGoogleSignInClicked(
-                    context = context,
-                    credentialManager = credentialManager,
-                    onAuthSuccess = { accountInfo ->
-                        scope.launch {
-                            try {
-                                onGoogleAuthSuccess(accountInfo)
-                                isLoading = false
-                                onAuthSuccess()
-                            } catch (e: Exception) {
-                                isLoading = false
-                                errorMessage = e.localizedMessage ?: "Google sign-in sync failed."
-                            }
-                        }
-                    },
-                    onAuthError = { msg ->
-                        PendingAuthCredentials.clear()
-                        isLoading = false
-                        errorMessage = msg
-                    },
-                    scope = scope,
-                    onAuthCancelled = {
-                        PendingAuthCredentials.clear()
-                        isLoading = false
-                    }
-                )
-            } catch (e: Exception) {
-                PendingAuthCredentials.clear()
-                isLoading = false
-                errorMessage = e.localizedMessage ?: "Authentication failed. Please try again."
-            }
-        }
-    }
+
 
     Box(
         modifier = Modifier
@@ -1069,65 +1019,7 @@ fun AuthScreen(
                         }
                     }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        HorizontalDivider(modifier = Modifier.weight(1f), color = MaterialTheme.colorScheme.outline)
-                        Text(
-                            text = "or",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        HorizontalDivider(modifier = Modifier.weight(1f), color = MaterialTheme.colorScheme.outline)
-                    }
 
-                    OutlinedButton(
-                        onClick = {
-                            PendingAuthCredentials.clear()
-                            val desiredHandle = if (activeTab == AuthTab.SIGN_UP) {
-                                NomiChatRepository.normalizeUsername(username)
-                            } else {
-                                ""
-                            }
-                            launchGoogleAuth(
-                                targetName = displayName.trim(),
-                                targetUsername = desiredHandle,
-                                targetDob = dob.trim().ifBlank { "2000-01-01" },
-                                mode = AuthFlowMode.GOOGLE_QUICK,
-                                returningId = ""
-                            )
-                        },
-                        enabled = !isLoading,
-                        shape = RoundedCornerShape(16.dp),
-                        border = BorderStroke(1.5.dp, EmeraldMid.copy(alpha = 0.55f)),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(50.dp)
-                            .testTag("google_sign_in_button")
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(24.dp)
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(MintLight),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = "G",
-                                color = EmeraldDeep,
-                                fontWeight = FontWeight.ExtraBold
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Text(
-                            text = stringResource(R.string.sign_in_google),
-                            style = MaterialTheme.typography.labelLarge,
-                            color = EmeraldDeep,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
 
                     Row(
                         modifier = Modifier

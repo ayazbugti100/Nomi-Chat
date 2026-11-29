@@ -1255,6 +1255,8 @@ fun AvatarPreviewDialog(
                                 .memoryCacheKey(cacheKey)
                                 .diskCacheKey(cacheKey)
                                 .diskCachePolicy(if (imageModel is ByteArray) CachePolicy.DISABLED else CachePolicy.ENABLED)
+                                .size(coil.size.Size.ORIGINAL)
+                                .precision(coil.size.Precision.EXACT)
                                 .crossfade(false)
                                 .build()
                         }
@@ -1437,6 +1439,8 @@ fun AvatarPreviewDialog(
                         .memoryCacheKey(fullCacheKey)
                         .diskCacheKey(fullCacheKey)
                         .diskCachePolicy(if (imageModel is ByteArray) CachePolicy.DISABLED else CachePolicy.ENABLED)
+                        .size(coil.size.Size.ORIGINAL)
+                        .precision(coil.size.Precision.EXACT)
                         .crossfade(false)
                         .build()
                 }

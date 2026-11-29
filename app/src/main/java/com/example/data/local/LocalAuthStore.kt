@@ -54,14 +54,21 @@ data class LocalAccountSettings(
 )
 
 class LocalAuthStore(context: Context) {
+    companion object {
+        private val sharedMutex = Mutex()
+        private val sharedChangeTick = MutableStateFlow(0L)
+        private val sharedModerationTick = MutableStateFlow(0L)
+        private val sharedIncomingAlerts = MutableSharedFlow<IncomingMessageAlert>(extraBufferCapacity = 64)
+    }
+
     private val file = File(context.applicationContext.filesDir, "nomi_auth_users.json")
     private val retiredUsernamesFile = File(context.applicationContext.filesDir, "nomi_retired_usernames.json")
     private val moderationFile = File(context.applicationContext.filesDir, "nomi_moderation_alerts.json")
-    private val mutex = Mutex()
-    private val changeTick = MutableStateFlow(0L)
-    private val moderationTick = MutableStateFlow(0L)
-    private val _incomingAlerts = MutableSharedFlow<IncomingMessageAlert>(extraBufferCapacity = 24)
-    val incomingAlerts: Flow<IncomingMessageAlert> = _incomingAlerts.asSharedFlow()
+    private val mutex: Mutex get() = sharedMutex
+    private val changeTick: MutableStateFlow<Long> get() = sharedChangeTick
+    private val moderationTick: MutableStateFlow<Long> get() = sharedModerationTick
+    private val _incomingAlerts: MutableSharedFlow<IncomingMessageAlert> get() = sharedIncomingAlerts
+    val incomingAlerts: Flow<IncomingMessageAlert> = sharedIncomingAlerts.asSharedFlow()
 
     private fun readRootUnlocked(): JSONObject {
         if (!file.exists()) return JSONObject()
@@ -475,6 +482,31 @@ class LocalAuthStore(context: Context) {
                 }
                 emptyList()
             }
+        }
+    }
+
+    suspend fun getStoryById(storyId: String): StoryItem? = withContext(Dispatchers.IO) {
+        if (storyId.isBlank()) return@withContext null
+        mutex.withLock {
+            val root = readRootUnlocked()
+            val keys = root.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val acc = root.optJSONObject(key) ?: continue
+                val storiesArr = acc.optJSONArray("stories") ?: continue
+                for (i in 0 until storiesArr.length()) {
+                    val sObj = storiesArr.optJSONObject(i) ?: continue
+                    if (sObj.optString("id") == storyId) {
+                        return@withLock jsonToStoryItem(
+                            obj = sObj,
+                            fallbackName = acc.optString("displayName", key),
+                            fallbackUsername = acc.optString("username", key),
+                            fallbackPhoto = if (acc.isNull("photoData")) null else acc.optString("photoData").takeIf { it.isNotBlank() }
+                        )
+                    }
+                }
+            }
+            null
         }
     }
 
@@ -1346,6 +1378,7 @@ class LocalAuthStore(context: Context) {
                 val nowSec = System.currentTimeMillis() / 1000L
 
                 var targetPeerHandle = ""
+                var targetPeerUid = ""
                 var targetThreadType = "chat"
                 var disappearingSec = 0L
                 var targetContactIdx = -1
@@ -1368,6 +1401,7 @@ class LocalAuthStore(context: Context) {
                         obj.put("typing", false)
                         obj.put("updatedAtSec", nowSec)
                         targetPeerHandle = obj.optString("username", "")
+                        targetPeerUid = obj.optString("peerUid", "")
                         targetThreadType = obj.optString("threadType", "chat")
                         targetContactIdx = i
                         break
@@ -1411,8 +1445,9 @@ class LocalAuthStore(context: Context) {
                 root.put(accountKey, account)
 
                 // Cross-account local delivery if target handle is another registered local account
-                if (validSender == "me" && targetThreadType == "chat" && targetPeerHandle.isNotBlank()) {
+                if (validSender == "me" && targetThreadType == "chat" && (targetPeerHandle.isNotBlank() || targetPeerUid.isNotBlank())) {
                     val peerKey = findAccountKeyByUsernameUnlocked(root, targetPeerHandle)
+                        ?: findAccountKeyByUsernameUnlocked(root, targetPeerUid)
                     if (peerKey != null && peerKey != accountKey) {
                         val peerAccount = root.optJSONObject(peerKey)
                         if (peerAccount != null && peerAccount.optString("accountStatus", "active") != "banned") {
@@ -1490,9 +1525,17 @@ class LocalAuthStore(context: Context) {
         var peerContactObj: JSONObject? = null
         var peerContactId = ""
 
+        val normSenderHandle = NomiChatRepository.normalizeUsername(senderHandle)
         for (i in 0 until peerContacts.length()) {
             val obj = peerContacts.optJSONObject(i) ?: continue
-            if (obj.optString("username") == senderHandle || obj.optString("peerUid") == senderKey) {
+            val cUser = obj.optString("username", "")
+            val cNorm = NomiChatRepository.normalizeUsername(cUser)
+            val cPeerUid = obj.optString("peerUid", "")
+            if ((normSenderHandle.isNotBlank() && cNorm.isNotBlank() && cNorm.equals(normSenderHandle, ignoreCase = true)) ||
+                (senderKey.isNotBlank() && cPeerUid.isNotBlank() && cPeerUid == senderKey) ||
+                (senderHandle.isNotBlank() && cUser.equals(senderHandle, ignoreCase = true)) ||
+                (senderHandle.isNotBlank() && cUser.equals(senderHandle.removePrefix("@"), ignoreCase = true))
+            ) {
                 peerContactObj = obj
                 peerContactId = obj.optString("id")
                 break
@@ -2837,9 +2880,19 @@ class LocalAuthStore(context: Context) {
     }
 
     suspend fun applyIncomingRemoteMessage(payload: JSONObject) = withContext(Dispatchers.IO) {
-        val recipientKey = payload.optString("recipientUserId").ifBlank { payload.optString("recipientUsername") }
-        val senderKey = payload.optString("senderUserId").ifBlank { payload.optString("senderUsername") }
-        val senderHandle = payload.optString("senderUsername", senderKey)
+        val recipientKey = payload.optString("recipientUserId")
+            .ifBlank { payload.optString("recipientUsername") }
+            .ifBlank { payload.optString("to") }
+            .ifBlank { payload.optString("target") }
+            .ifBlank { payload.optString("recipient") }
+        val senderKey = payload.optString("senderUserId")
+            .ifBlank { payload.optString("senderUsername") }
+            .ifBlank { payload.optString("from") }
+            .ifBlank { payload.optString("sender") }
+        val senderHandle = payload.optString("senderUsername")
+            .ifBlank { payload.optString("from") }
+            .ifBlank { payload.optString("sender") }
+            .ifBlank { senderKey }
         val senderName = payload.optString("senderDisplayName", senderHandle).ifBlank { senderHandle }
         val text = payload.optString("text", "")
         val messageType = payload.optString("messageType", "text")
@@ -2849,7 +2902,7 @@ class LocalAuthStore(context: Context) {
         val nowSec = payload.optLong("createdAtSec", System.currentTimeMillis() / 1000L)
         val senderMsgId = payload.optString("senderMessageId", payload.optString("messageId", ""))
         val senderContactId = payload.optString("senderContactId", payload.optString("contactId", ""))
-        if (recipientKey.isBlank() || senderHandle.isBlank() || text.isBlank()) return@withContext
+        if (recipientKey.isBlank() || senderHandle.isBlank() || (text.isBlank() && mediaData.isNullOrBlank())) return@withContext
 
         mutex.withLock {
             val root = readRootUnlocked()
@@ -2863,7 +2916,7 @@ class LocalAuthStore(context: Context) {
                     val arr = existingMsgs.optJSONArray(cId) ?: continue
                     for (i in 0 until arr.length()) {
                         val m = arr.optJSONObject(i) ?: continue
-                        if (m.optString("senderMessageId") == senderMsgId) return@withLock
+                        if (m.optString("senderMessageId") == senderMsgId || m.optString("id") == senderMsgId) return@withLock
                     }
                 }
             }
@@ -3067,6 +3120,247 @@ class LocalAuthStore(context: Context) {
             }
             root.put(resolvedKey, current)
             writeRootUnlocked(root)
+        }
+    }
+
+    suspend fun applyRemoteStoryView(payload: JSONObject) = withContext(Dispatchers.IO) {
+        val storyId = payload.optString("storyId", "")
+        val viewerUid = payload.optString("viewerUid", "")
+            .ifBlank { payload.optString("userId", "") }
+            .ifBlank { payload.optString("from", "") }
+            .ifBlank { payload.optString("sender", "") }
+        val viewerUsername = payload.optString("viewerUsername", viewerUid).ifBlank { viewerUid }
+        val viewerName = payload.optString("viewerName", viewerUsername).ifBlank { viewerUsername }
+        val viewerPhoto = if (payload.isNull("viewerPhotoData")) null else payload.optString("viewerPhotoData").takeIf { it.isNotBlank() }
+        val viewedAtMs = payload.optLong("viewedAtMs", System.currentTimeMillis())
+
+        if (storyId.isBlank() || viewerUid.isBlank()) return@withContext
+
+        mutex.withLock {
+            val root = readRootUnlocked()
+            var modified = false
+            val keys = root.keys()
+            while (keys.hasNext()) {
+                val accKey = keys.next()
+                val acc = root.optJSONObject(accKey) ?: continue
+                val storiesArr = acc.optJSONArray("stories") ?: continue
+                for (i in 0 until storiesArr.length()) {
+                    val sObj = storiesArr.optJSONObject(i) ?: continue
+                    if (sObj.optString("id") == storyId) {
+                        if (accKey == viewerUid || acc.optString("username").equals(viewerUsername, ignoreCase = true)) {
+                            continue
+                        }
+                        val viewedArr = sObj.optJSONArray("viewedByUids") ?: JSONArray()
+                        var alreadyInViewed = false
+                        for (j in 0 until viewedArr.length()) {
+                            val v = viewedArr.optString(j)
+                            if (v == viewerUid || v.equals(viewerUsername, ignoreCase = true)) {
+                                alreadyInViewed = true
+                                break
+                            }
+                        }
+                        if (!alreadyInViewed) {
+                            viewedArr.put(viewerUid)
+                            sObj.put("viewedByUids", viewedArr)
+                            modified = true
+                        }
+
+                        val viewsArr = sObj.optJSONArray("views") ?: JSONArray()
+                        var existingViewObj: JSONObject? = null
+                        for (v in 0 until viewsArr.length()) {
+                            val vObj = viewsArr.optJSONObject(v) ?: continue
+                            val vUid = vObj.optString("viewerUid")
+                            val vUser = vObj.optString("viewerUsername")
+                            if (vUid == viewerUid || (viewerUsername.isNotBlank() && vUser.equals(viewerUsername, ignoreCase = true))) {
+                                existingViewObj = vObj
+                                break
+                            }
+                        }
+                        if (existingViewObj == null) {
+                            viewsArr.put(
+                                JSONObject().apply {
+                                    put("viewerUid", viewerUid)
+                                    put("viewerName", viewerName)
+                                    put("viewerUsername", viewerUsername)
+                                    if (viewerPhoto != null) put("viewerPhotoData", viewerPhoto) else put("viewerPhotoData", JSONObject.NULL)
+                                    put("liked", payload.optBoolean("liked", false))
+                                    put("reactionEmoji", payload.optString("reactionEmoji", ""))
+                                    put("viewedAtMs", viewedAtMs)
+                                }
+                            )
+                            sObj.put("views", viewsArr)
+                            modified = true
+                        }
+                    }
+                }
+                if (modified) {
+                    acc.put("stories", storiesArr)
+                    root.put(accKey, acc)
+                }
+            }
+            if (modified) {
+                writeRootUnlocked(root)
+            }
+        }
+    }
+
+    suspend fun applyRemoteStoryReaction(payload: JSONObject) = withContext(Dispatchers.IO) {
+        val storyId = payload.optString("storyId", "")
+        val viewerUid = payload.optString("viewerUid", "").ifBlank { payload.optString("userId", "") }
+        val liked = if (payload.has("liked")) payload.optBoolean("liked") else null
+        val reactionEmoji = if (payload.has("reactionEmoji")) payload.optString("reactionEmoji") else null
+        if (storyId.isBlank() || viewerUid.isBlank()) return@withContext
+
+        mutex.withLock {
+            val root = readRootUnlocked()
+            var modified = false
+            val keys = root.keys()
+            while (keys.hasNext()) {
+                val accKey = keys.next()
+                val acc = root.optJSONObject(accKey) ?: continue
+                val storiesArr = acc.optJSONArray("stories") ?: continue
+                for (i in 0 until storiesArr.length()) {
+                    val sObj = storiesArr.optJSONObject(i) ?: continue
+                    if (sObj.optString("id") == storyId) {
+                        val likedArr = sObj.optJSONArray("likedByUids") ?: JSONArray()
+                        if (liked != null) {
+                            val newLikedArr = JSONArray()
+                            for (j in 0 until likedArr.length()) {
+                                val item = likedArr.optString(j)
+                                if (item != viewerUid) newLikedArr.put(item)
+                            }
+                            if (liked) newLikedArr.put(viewerUid)
+                            sObj.put("likedByUids", newLikedArr)
+                            modified = true
+                        }
+                        val viewsArr = sObj.optJSONArray("views") ?: JSONArray()
+                        for (v in 0 until viewsArr.length()) {
+                            val vObj = viewsArr.optJSONObject(v) ?: continue
+                            if (vObj.optString("viewerUid") == viewerUid) {
+                                if (liked != null) vObj.put("liked", liked)
+                                if (reactionEmoji != null) vObj.put("reactionEmoji", reactionEmoji)
+                                modified = true
+                            }
+                        }
+                    }
+                }
+                if (modified) {
+                    acc.put("stories", storiesArr)
+                    root.put(accKey, acc)
+                }
+            }
+            if (modified) {
+                writeRootUnlocked(root)
+            }
+        }
+    }
+
+    suspend fun applyRemoteStoryPost(payload: JSONObject) = withContext(Dispatchers.IO) {
+        val storyId = payload.optString("storyId", "")
+        val authorUid = payload.optString("userId", "").ifBlank { payload.optString("authorUid", "") }
+        val authorUsername = payload.optString("authorUsername", "").ifBlank { payload.optString("username", authorUid) }
+        val authorName = payload.optString("authorName", "").ifBlank { payload.optString("displayName", authorUsername) }
+        val authorPhoto = if (payload.isNull("authorPhotoData")) null else payload.optString("authorPhotoData").takeIf { it.isNotBlank() }
+        val mediaData = payload.optString("mediaData", "")
+        if (storyId.isBlank() || authorUid.isBlank() || mediaData.isBlank()) return@withContext
+
+        mutex.withLock {
+            val root = readRootUnlocked()
+            val resolvedKey = findAccountKeyByUsernameUnlocked(root, authorUid)
+                ?: findAccountKeyByUsernameUnlocked(root, authorUsername)
+                ?: authorUid
+            val acc = root.optJSONObject(resolvedKey) ?: JSONObject().apply {
+                put("userId", authorUid)
+                put("username", authorUsername)
+                put("displayName", authorName)
+                if (authorPhoto != null) put("photoData", authorPhoto)
+            }
+            val storiesArr = acc.optJSONArray("stories") ?: JSONArray()
+            var existingIndex = -1
+            for (i in 0 until storiesArr.length()) {
+                val s = storiesArr.optJSONObject(i) ?: continue
+                if (s.optString("id") == storyId) {
+                    existingIndex = i
+                    break
+                }
+            }
+            val storyObj = if (existingIndex >= 0) storiesArr.getJSONObject(existingIndex) else JSONObject()
+            storyObj.put("id", storyId)
+            storyObj.put("userId", authorUid)
+            storyObj.put("authorName", authorName)
+            storyObj.put("authorUsername", authorUsername)
+            if (authorPhoto != null) storyObj.put("authorPhotoData", authorPhoto)
+            storyObj.put("mediaData", mediaData)
+            storyObj.put("mediaType", payload.optString("mediaType", "image"))
+            storyObj.put("caption", payload.optString("caption", ""))
+            storyObj.put("storyFont", payload.optString("storyFont", StoryFontStyle.NOTO_NASTALIQ.key))
+            storyObj.put("musicTag", payload.optString("musicTag", ""))
+            storyObj.put("overlayText", payload.optString("overlayText", ""))
+            storyObj.put("overlayColorHex", payload.optLong("overlayColorHex", 0xFFFFFFFFL))
+            storyObj.put("overlayYFraction", payload.optDouble("overlayYFraction", 0.5))
+            storyObj.put("stickersJson", payload.optString("stickersJson", ""))
+            storyObj.put("drawingJson", payload.optString("drawingJson", ""))
+            storyObj.put("cropMode", payload.optString("cropMode", "crop"))
+            storyObj.put("rotationDegrees", payload.optLong("rotationDegrees", 0L))
+            if (!storyObj.has("viewedByUids")) storyObj.put("viewedByUids", JSONArray())
+            if (!storyObj.has("likedByUids")) storyObj.put("likedByUids", JSONArray())
+            if (!storyObj.has("views")) storyObj.put("views", JSONArray())
+            val createdAtMs = payload.optLong("createdAtMs", System.currentTimeMillis())
+            storyObj.put("createdAtMs", createdAtMs)
+            storyObj.put("expiresAtMs", payload.optLong("expiresAtMs", createdAtMs + STORY_DURATION_MS))
+
+            if (existingIndex >= 0) {
+                storiesArr.put(existingIndex, storyObj)
+            } else {
+                storiesArr.put(storyObj)
+            }
+            acc.put("stories", storiesArr)
+            root.put(resolvedKey, acc)
+            writeRootUnlocked(root)
+        }
+    }
+
+    suspend fun applyRemoteMessageDelete(payload: JSONObject) = withContext(Dispatchers.IO) {
+        val contactId = payload.optString("contactId", "")
+        val messageId = payload.optString("messageId", "")
+        if (messageId.isBlank()) return@withContext
+
+        mutex.withLock {
+            val root = readRootUnlocked()
+            var modified = false
+            val keys = root.keys()
+            while (keys.hasNext()) {
+                val accKey = keys.next()
+                val acc = root.optJSONObject(accKey) ?: continue
+                val msgsObj = acc.optJSONObject("messages") ?: continue
+                val mKeys = msgsObj.keys()
+                while (mKeys.hasNext()) {
+                    val cId = mKeys.next()
+                    if (contactId.isNotBlank() && cId != contactId) continue
+                    val mArr = msgsObj.optJSONArray(cId) ?: continue
+                    val newArr = JSONArray()
+                    var changedInThread = false
+                    for (i in 0 until mArr.length()) {
+                        val m = mArr.optJSONObject(i) ?: continue
+                        if (m.optString("id") == messageId || m.optString("senderMessageId") == messageId) {
+                            changedInThread = true
+                            modified = true
+                        } else {
+                            newArr.put(m)
+                        }
+                    }
+                    if (changedInThread) {
+                        msgsObj.put(cId, newArr)
+                    }
+                }
+                if (modified) {
+                    acc.put("messages", msgsObj)
+                    root.put(accKey, acc)
+                }
+            }
+            if (modified) {
+                writeRootUnlocked(root)
+            }
         }
     }
 
