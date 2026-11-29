@@ -1,4 +1,4 @@
-name: Build & Publish Nomi Chat APK
+name: Build & Publish Neon Chat APK
 
 on:
   push:
@@ -48,14 +48,14 @@ jobs:
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: NomiChat-APK
-          path: download/NomiChat.apk
+          name: NeonChat-APK
+          path: download/NeonChat.apk
           if-no-files-found: error
 
       - name: Publish APK to GitHub Releases (latest)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
-          name: Latest Nomi Chat APK
-          files: download/NomiChat.apk
+          name: Latest Neon Chat APK
+          files: download/NeonChat.apk
           make_latest: true

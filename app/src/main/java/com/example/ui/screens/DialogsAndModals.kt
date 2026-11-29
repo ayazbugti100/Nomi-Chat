@@ -957,7 +957,7 @@ fun AppLockSetupDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "Protect Nomi Chat with a 4–6 digit App Lock PIN on this device.",
+                    text = "Protect Neon Chat with a 4–6 digit App Lock PIN on this device.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -1039,7 +1039,7 @@ fun PremiumFeaturesDialog(
                 modifier = Modifier.size(36.dp)
             )
         },
-        title = { Text("Nomi Chat Premium", style = MaterialTheme.typography.titleMedium) },
+        title = { Text("Neon Chat Premium", style = MaterialTheme.typography.titleMedium) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(
@@ -1113,7 +1113,7 @@ fun AppLockOverlay(
                     tint = EmeraldDark,
                     modifier = Modifier.size(40.dp)
                 )
-                Text("Nomi Chat Locked", style = MaterialTheme.typography.titleMedium)
+                Text("Neon Chat Locked", style = MaterialTheme.typography.titleMedium)
                 OutlinedTextField(
                     value = pin,
                     onValueChange = {

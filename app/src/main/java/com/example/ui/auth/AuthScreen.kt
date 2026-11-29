@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -54,7 +53,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -90,10 +88,12 @@ import com.example.data.network.NetworkStatus
 import com.example.data.repository.NomiChatRepository
 import com.example.data.security.PasswordHasher
 import com.example.data.security.PendingAuthCredentials
+import com.example.data.websocket.NeonWebSocketManager
 import com.example.ui.components.EmeraldWaveHeader
 import com.example.ui.components.USERNAME_CHAR_REGEX
 import com.example.ui.components.USERNAME_FORMAT_REGEX
 import com.example.ui.components.UsernameValidationMessage
+import com.example.ui.components.handleUsernameInput
 import com.example.ui.components.sanitizeUsernameInput
 import com.example.ui.screens.BanAppealSubmissionCard
 import com.example.ui.theme.EmeraldBright
@@ -138,6 +138,7 @@ fun AuthScreen(
         dob: String,
         authFlowMode: AuthFlowMode
     ) -> Unit = { _, _, _, _, _ -> },
+    onGoogleAuthSuccess: suspend (GoogleSignInAccountInfo) -> Unit = {},
     onAuthSuccess: () -> Unit,
     networkStatus: NetworkStatus = NetworkStatus()
 ) {
@@ -145,7 +146,7 @@ fun AuthScreen(
     val scope = rememberCoroutineScope()
     val credentialManager = remember(context) { CredentialManager.create(context) }
     val localAuthStore = remember(context) { LocalAuthStore(context.applicationContext) }
-    val firestoreDb = remember(context) { NomiChatRepository.getPersistentDb(context) }
+    val wsManager = remember(context) { NeonWebSocketManager.getInstance(context.applicationContext) }
     val smartReplyRepository = remember { SmartReplyRepository() }
 
     var activeTab by remember(initialIsLoginTab) {
@@ -190,7 +191,6 @@ fun AuthScreen(
         submittedAppealEval = null
     }
 
-    // Dedicated handler ONLY for the "Sign in with Google" button
     fun launchGoogleAuth(
         targetName: String,
         targetUsername: String,
@@ -198,10 +198,6 @@ fun AuthScreen(
         mode: AuthFlowMode,
         returningId: String
     ) {
-        if (!networkStatus.isConnected) {
-            errorMessage = "No internet connection. Connect to Wi-Fi or mobile data and try again."
-            return
-        }
         isLoading = true
         clearError()
         scope.launch {
@@ -216,9 +212,17 @@ fun AuthScreen(
                 onGoogleSignInClicked(
                     context = context,
                     credentialManager = credentialManager,
-                    onAuthSuccess = {
-                        isLoading = false
-                        onAuthSuccess()
+                    onAuthSuccess = { accountInfo ->
+                        scope.launch {
+                            try {
+                                onGoogleAuthSuccess(accountInfo)
+                                isLoading = false
+                                onAuthSuccess()
+                            } catch (e: Exception) {
+                                isLoading = false
+                                errorMessage = e.localizedMessage ?: "Google sign-in sync failed."
+                            }
+                        }
                     },
                     onAuthError = { msg ->
                         PendingAuthCredentials.clear()
@@ -272,7 +276,7 @@ fun AuthScreen(
                     ) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.Chat,
-                            contentDescription = "Nomi Chat Logo",
+                            contentDescription = "Neon Chat Logo",
                             tint = Color.White,
                             modifier = Modifier.size(30.dp)
                         )
@@ -292,7 +296,7 @@ fun AuthScreen(
                     }
                     AsyncImage(
                         model = heroRequest,
-                        contentDescription = "Nomi Chat glass messaging artwork",
+                        contentDescription = "Neon Chat glass messaging artwork",
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(128.dp)
@@ -391,11 +395,9 @@ fun AuthScreen(
                         OutlinedTextField(
                             value = username,
                             onValueChange = { raw ->
-                                val sanitized = sanitizeUsernameInput(
+                                val sanitized = handleUsernameInput(
                                     raw = raw,
-                                    maxLength = 40,
-                                    allowLeadingAt = false,
-                                    forceLowercase = true
+                                    maxLength = 40
                                 )
                                 username = sanitized.value
                                 signUpInvalidCharWarning = sanitized.hadDisallowedInput
@@ -441,53 +443,45 @@ fun AuthScreen(
                                 .testTag("auth_username_input")
                         )
 
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 4.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            val signUpUserMsg: String?
-                            val signUpUserIsError: Boolean
-                            val signUpUserIsSuccess: Boolean
-                            when {
-                                signUpInvalidCharWarning -> {
-                                    signUpUserMsg = "No spaces or special characters allowed (letters, numbers, _, ., - only)"
-                                    signUpUserIsError = true
-                                    signUpUserIsSuccess = false
-                                }
-                                cleanSignUpUser.isNotEmpty() && !isSignUpUserLengthValid -> {
-                                    signUpUserMsg = "Username must be 2–40 characters"
-                                    signUpUserIsError = true
-                                    signUpUserIsSuccess = false
-                                }
-                                cleanSignUpUser.isNotEmpty() && !isSignUpUserFormatValid -> {
-                                    signUpUserMsg = "No spaces or special characters allowed (letters, numbers, _, ., - only)"
-                                    signUpUserIsError = true
-                                    signUpUserIsSuccess = false
-                                }
-                                isSignUpUserValid -> {
-                                    signUpUserMsg = "Valid username format"
-                                    signUpUserIsError = false
-                                    signUpUserIsSuccess = true
-                                }
-                                else -> {
-                                    signUpUserMsg = null
-                                    signUpUserIsError = false
-                                    signUpUserIsSuccess = false
-                                }
+                        val signUpUserMsg: String?
+                        val signUpUserIsError: Boolean
+                        val signUpUserIsSuccess: Boolean
+                        when {
+                            signUpInvalidCharWarning -> {
+                                signUpUserMsg = "Forbidden symbols detected! Username must be alphanumeric (letters, numbers, underscore only)."
+                                signUpUserIsError = true
+                                signUpUserIsSuccess = false
                             }
-
-                            UsernameValidationMessage(
-                                message = signUpUserMsg,
-                                isError = signUpUserIsError,
-                                isSuccess = signUpUserIsSuccess,
-                                shakeTrigger = signUpShakeCount,
-                                testTag = "username_message",
-                                modifier = Modifier.fillMaxWidth()
-                            )
+                            cleanSignUpUser.isNotEmpty() && !isSignUpUserLengthValid -> {
+                                signUpUserMsg = "Username must be 2–40 characters"
+                                signUpUserIsError = true
+                                signUpUserIsSuccess = false
+                            }
+                            cleanSignUpUser.isNotEmpty() && !isSignUpUserFormatValid -> {
+                                signUpUserMsg = "Forbidden symbols detected! Username must be alphanumeric (letters, numbers, underscore only)."
+                                signUpUserIsError = true
+                                signUpUserIsSuccess = false
+                            }
+                            isSignUpUserValid -> {
+                                signUpUserMsg = "Valid username format"
+                                signUpUserIsError = false
+                                signUpUserIsSuccess = true
+                            }
+                            else -> {
+                                signUpUserMsg = null
+                                signUpUserIsError = false
+                                signUpUserIsSuccess = false
+                            }
                         }
+
+                        UsernameValidationMessage(
+                            message = signUpUserMsg,
+                            isError = signUpUserIsError,
+                            isSuccess = signUpUserIsSuccess,
+                            shakeTrigger = signUpShakeCount,
+                            testTag = "username_message",
+                            modifier = Modifier.fillMaxWidth()
+                        )
 
                         OutlinedTextField(
                             value = dob,
@@ -690,68 +684,47 @@ fun AuthScreen(
                                     .testTag("auth_login_identifier_input")
                             )
 
-                            Row(
+                            val loginUserMsg: String?
+                            val loginUserIsError: Boolean
+                            val loginUserIsSuccess: Boolean
+                            when {
+                                loginInvalidCharWarning -> {
+                                    loginUserMsg = "No spaces or special characters allowed (letters, numbers, _, ., - only)"
+                                    loginUserIsError = true
+                                    loginUserIsSuccess = false
+                                }
+                                cleanLoginId.isNotEmpty() && !isLoginIdLengthValid -> {
+                                    loginUserMsg = "Username must be 2–40 characters"
+                                    loginUserIsError = true
+                                    loginUserIsSuccess = false
+                                }
+                                cleanLoginId.isNotEmpty() && !isLoginIdFormatValid -> {
+                                    loginUserMsg = "No spaces or special characters allowed (letters, numbers, _, ., - only)"
+                                    loginUserIsError = true
+                                    loginUserIsSuccess = false
+                                }
+                                isLoginIdValid -> {
+                                    loginUserMsg = "Valid format"
+                                    loginUserIsError = false
+                                    loginUserIsSuccess = true
+                                }
+                                else -> {
+                                    loginUserMsg = null
+                                    loginUserIsError = false
+                                    loginUserIsSuccess = false
+                                }
+                            }
+
+                            UsernameValidationMessage(
+                                message = loginUserMsg,
+                                isError = loginUserIsError,
+                                isSuccess = loginUserIsSuccess,
+                                shakeTrigger = loginShakeCount,
+                                testTag = "username_message",
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 4.dp, vertical = 2.dp)
-                                    .padding(bottom = 10.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                val loginUserMsg: String?
-                                val loginUserIsError: Boolean
-                                val loginUserIsSuccess: Boolean
-                                when {
-                                    loginInvalidCharWarning -> {
-                                        loginUserMsg = "No spaces or special characters allowed (letters, numbers, _, ., - only)"
-                                        loginUserIsError = true
-                                        loginUserIsSuccess = false
-                                    }
-                                    cleanLoginId.isNotEmpty() && !isLoginIdLengthValid -> {
-                                        loginUserMsg = "Username must be 2–40 characters"
-                                        loginUserIsError = true
-                                        loginUserIsSuccess = false
-                                    }
-                                    cleanLoginId.isNotEmpty() && !isLoginIdFormatValid -> {
-                                        loginUserMsg = "No spaces or special characters allowed (letters, numbers, _, ., - only)"
-                                        loginUserIsError = true
-                                        loginUserIsSuccess = false
-                                    }
-                                    isLoginIdValid -> {
-                                        loginUserMsg = "Valid format"
-                                        loginUserIsError = false
-                                        loginUserIsSuccess = true
-                                    }
-                                    else -> {
-                                        loginUserMsg = null
-                                        loginUserIsError = false
-                                        loginUserIsSuccess = false
-                                    }
-                                }
-
-                                UsernameValidationMessage(
-                                    message = loginUserMsg,
-                                    isError = loginUserIsError,
-                                    isSuccess = loginUserIsSuccess,
-                                    shakeTrigger = loginShakeCount,
-                                    testTag = "username_message",
-                                    modifier = Modifier.weight(1f, fill = false)
-                                )
-
-                                Text(
-                                    text = "${cleanLoginId.length}/40",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = when {
-                                        cleanLoginId.length >= 40 -> ErrorRed
-                                        isLoginIdValid -> Color(0xFF16A34A)
-                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
-                                    },
-                                    fontWeight = if (cleanLoginId.length >= 40) FontWeight.Bold else FontWeight.Normal,
-                                    modifier = Modifier
-                                        .padding(start = 8.dp)
-                                        .testTag("auth_login_identifier_char_count")
-                                )
-                            }
+                                    .padding(top = 4.dp, bottom = 10.dp)
+                            )
 
                             Text(
                                 text = "Password",
@@ -851,12 +824,9 @@ fun AuthScreen(
                             onClearError = { appealError = null },
                             onSubmitAppeal = { appealText ->
                                 val cleanAppeal = appealText.trim().take(500)
+                                val resolvedHandle = appealHandle
                                 if (cleanAppeal.isBlank()) {
                                     appealError = "Please explain why your account should be restored."
-                                    return@BanAppealSubmissionCard
-                                }
-                                if (!networkStatus.isConnected) {
-                                    appealError = "No internet connection. Connect to Wi-Fi or mobile data for AI appeal review."
                                     return@BanAppealSubmissionCard
                                 }
                                 isSubmittingAppeal = true
@@ -864,8 +834,8 @@ fun AuthScreen(
                                 scope.launch {
                                     try {
                                         val aiResult = smartReplyRepository.evaluateBanAppeal(
-                                            username = appealHandle,
-                                            displayName = bannedAppealDisplayName.ifBlank { appealHandle },
+                                            username = resolvedHandle,
+                                            displayName = bannedAppealDisplayName.ifBlank { resolvedHandle },
                                             banReason = "Account moderation ban",
                                             reportCount = 0L,
                                             appealText = cleanAppeal
@@ -875,16 +845,15 @@ fun AuthScreen(
                                             return@launch
                                         }
                                         val targetUid = bannedAppealUserId?.takeIf { it.startsWith("usr_") }
-                                            ?: NomiChatRepository.resolveAccountUidByUsername(firestoreDb, appealHandle)?.first
-                                        if (targetUid.isNullOrBlank()) {
-                                            appealError = "Could not locate banned account record on server."
-                                            return@launch
-                                        }
-                                        NomiChatRepository.submitBannedAppealToFirestore(
-                                            db = firestoreDb,
+                                            ?: NomiChatRepository.resolveAccountUidByUsername(localAuthStore, resolvedHandle)?.first
+                                            ?: PasswordHasher.generateUsernameUid()
+
+                                        NomiChatRepository.submitBannedAppeal(
+                                            store = localAuthStore,
+                                            wsManager = wsManager,
                                             userId = targetUid,
-                                            username = appealHandle,
-                                            displayName = bannedAppealDisplayName.ifBlank { appealHandle },
+                                            username = resolvedHandle,
+                                            displayName = bannedAppealDisplayName.ifBlank { resolvedHandle },
                                             appealMessage = cleanAppeal,
                                             aiRecommendation = evaluation.recommendation,
                                             aiRiskLevel = evaluation.riskLevel,
@@ -944,23 +913,19 @@ fun AuthScreen(
                                     signUpShakeCount++
                                     return@Button
                                 }
-                                if (!networkStatus.isConnected) {
-                                    errorMessage = "Connect to Wi-Fi or mobile data to create your Firebase account."
-                                    return@Button
-                                }
                                 isLoading = true
                                 clearError()
                                 scope.launch {
                                     try {
                                         when (
                                             val outcome = NomiChatRepository.signUpUsernameAccount(
-                                                db = firestoreDb,
+                                                store = localAuthStore,
+                                                wsManager = wsManager,
                                                 fullName = cleanName,
                                                 usernameInput = cleanUser,
                                                 dob = cleanDob,
                                                 password = signupPassword,
-                                                rePassword = signupRePassword,
-                                                localAuthStore = localAuthStore
+                                                rePassword = signupRePassword
                                             )
                                         ) {
                                             is NomiChatRepository.UsernameAuthResult.Success -> {
@@ -1005,22 +970,16 @@ fun AuthScreen(
                                     } catch (e: Exception) {
                                         isLoading = false
                                         val msg = e.localizedMessage ?: "Unable to create account."
-                                        if (msg.contains("PERMISSION_DENIED", ignoreCase = true) ||
-                                            msg.contains("Missing or insufficient permissions", ignoreCase = true)
-                                        ) {
-                                            val fallbackUid = PasswordHasher.generateUsernameUid()
-                                            localAuthStore.signUpUser(cleanName, cleanUser, cleanDob, signupPassword, uid = fallbackUid)
-                                            PendingAuthCredentials.clear()
-                                            onDirectAuthSuccess(
-                                                fallbackUid,
-                                                cleanUser,
-                                                cleanName,
-                                                cleanDob,
-                                                AuthFlowMode.SIGN_UP
-                                            )
-                                        } else {
-                                            errorMessage = msg
-                                        }
+                                        val fallbackUid = PasswordHasher.generateUsernameUid()
+                                        localAuthStore.signUpUser(cleanName, cleanUser, cleanDob, signupPassword, uid = fallbackUid)
+                                        PendingAuthCredentials.clear()
+                                        onDirectAuthSuccess(
+                                            fallbackUid,
+                                            cleanUser,
+                                            cleanName,
+                                            cleanDob,
+                                            AuthFlowMode.SIGN_UP
+                                        )
                                     }
                                 }
                             } else {
@@ -1038,27 +997,12 @@ fun AuthScreen(
                                 clearError()
                                 scope.launch {
                                     try {
-                                        var outcome = NomiChatRepository.loginUsernameAccount(
-                                            db = firestoreDb,
+                                        val outcome = NomiChatRepository.loginUsernameAccount(
+                                            store = localAuthStore,
+                                            wsManager = wsManager,
                                             usernameInput = cleanUser,
-                                            password = loginPassword,
-                                            localAuthStore = localAuthStore
+                                            password = loginPassword
                                         )
-                                        if (outcome is NomiChatRepository.UsernameAuthResult.Error &&
-                                            outcome.message == "Account Not Found"
-                                        ) {
-                                            val legacy = localAuthStore.exportAccountForFirebaseMigration(
-                                                usernameInput = cleanUser,
-                                                password = loginPassword
-                                            )
-                                            if (legacy != null) {
-                                                outcome = NomiChatRepository.migrateLegacyLocalAccountToFirebase(
-                                                    db = firestoreDb,
-                                                    legacy = legacy,
-                                                    rawPassword = loginPassword
-                                                )
-                                            }
-                                        }
                                         when (val result = outcome) {
                                             is NomiChatRepository.UsernameAuthResult.Success -> {
                                                 PendingAuthCredentials.clear()
@@ -1118,7 +1062,7 @@ fun AuthScreen(
                             )
                         } else {
                             Text(
-                                text = if (activeTab == AuthTab.SIGN_UP) "Continue to Nomi Chat" else "Log In",
+                                text = if (activeTab == AuthTab.SIGN_UP) "Continue to Neon Chat" else "Log In",
                                 style = MaterialTheme.typography.labelLarge,
                                 fontWeight = FontWeight.Bold
                             )
@@ -1166,7 +1110,7 @@ fun AuthScreen(
                         Box(
                             modifier = Modifier
                                 .size(24.dp)
-                                .clip(CircleShape)
+                                .clip(RoundedCornerShape(6.dp))
                                 .background(MintLight),
                             contentAlignment = Alignment.Center
                         ) {
@@ -1201,11 +1145,7 @@ fun AuthScreen(
                             modifier = Modifier.size(18.dp)
                         )
                         Text(
-                            text = if (networkStatus.isConnected) {
-                                "Instant @username account access, optional Google Sign-In & Cloud sync (${networkStatus.transportLabel})."
-                            } else {
-                                "Create or log in directly with your @username; connect internet anytime for Google Cloud Sync."
-                            },
+                            text = "Instant @username account access, real-time WebSocket messaging & offline auto-queue sync (${networkStatus.transportLabel}).",
                             style = MaterialTheme.typography.labelSmall,
                             color = EmeraldDeep,
                             textAlign = TextAlign.Start

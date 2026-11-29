@@ -91,7 +91,7 @@ object PasswordHasher {
 
 /**
  * Holds the raw password strictly in volatile memory between AuthScreen submission
- * and authenticated Firestore setup, so plaintext passwords are never persisted to disk.
+ * and authenticated WebSocket session setup, so plaintext passwords are never persisted to disk.
  */
 object PendingAuthCredentials {
     @Volatile

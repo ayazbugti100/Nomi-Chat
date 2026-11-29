@@ -1,12 +1,16 @@
 package com.example.data.local
 
 import android.content.Context
+import com.example.data.model.ADMIN_GMAIL
+import com.example.data.model.AdminUserRecord
 import com.example.data.model.BAN_REPORT_LIMIT
 import com.example.data.model.ChatMessage
 import com.example.data.model.ChatThread
+import com.example.data.model.CloudTimestamp
 import com.example.data.model.DirectoryLookupResult
 import com.example.data.model.IncomingMessageAlert
 import com.example.data.model.MessageReceiptStatus
+import com.example.data.model.ModerationAlert
 import com.example.data.model.ProfileVisibilityMode
 import com.example.data.model.ReportOutcome
 import com.example.data.model.STORY_DURATION_MS
@@ -18,12 +22,12 @@ import com.example.data.model.UserProfile
 import com.example.data.repository.NomiChatRepository
 import com.example.data.repository.NomiDataSource
 import com.example.data.security.PasswordHasher
-import com.google.firebase.Timestamp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -52,8 +56,10 @@ data class LocalAccountSettings(
 class LocalAuthStore(context: Context) {
     private val file = File(context.applicationContext.filesDir, "nomi_auth_users.json")
     private val retiredUsernamesFile = File(context.applicationContext.filesDir, "nomi_retired_usernames.json")
+    private val moderationFile = File(context.applicationContext.filesDir, "nomi_moderation_alerts.json")
     private val mutex = Mutex()
     private val changeTick = MutableStateFlow(0L)
+    private val moderationTick = MutableStateFlow(0L)
     private val _incomingAlerts = MutableSharedFlow<IncomingMessageAlert>(extraBufferCapacity = 24)
     val incomingAlerts: Flow<IncomingMessageAlert> = _incomingAlerts.asSharedFlow()
 
@@ -270,13 +276,20 @@ class LocalAuthStore(context: Context) {
         }
     }
 
-    private fun findAccountKeyByUsernameUnlocked(root: JSONObject, targetUsername: String): String? {
-        if (root.has(targetUsername)) return targetUsername
+    private fun findAccountKeyByUsernameUnlocked(root: JSONObject, targetIdentifier: String): String? {
+        if (targetIdentifier.isBlank()) return null
+        if (root.has(targetIdentifier)) return targetIdentifier
+        val normalizedTarget = NomiChatRepository.normalizeUsername(targetIdentifier)
         val keys = root.keys()
         while (keys.hasNext()) {
             val key = keys.next()
             val obj = root.optJSONObject(key) ?: continue
-            if (obj.optString("username") == targetUsername) {
+            val uid = obj.optString("userId", "")
+            val handle = obj.optString("username", "")
+            if (uid.equals(targetIdentifier, ignoreCase = false) ||
+                handle.equals(targetIdentifier, ignoreCase = true) ||
+                (normalizedTarget.isNotBlank() && handle.equals(normalizedTarget, ignoreCase = true))
+            ) {
                 return key
             }
         }
@@ -287,7 +300,8 @@ class LocalAuthStore(context: Context) {
         withContext(Dispatchers.IO) {
             mutex.withLock {
                 val root = readRootUnlocked()
-                val obj = root.optJSONObject(username) ?: return@withLock null
+                val key = findAccountKeyByUsernameUnlocked(root, username) ?: return@withLock null
+                val obj = root.optJSONObject(key) ?: return@withLock null
                 jsonToUserProfile(obj)
             }
         }
@@ -312,7 +326,8 @@ class LocalAuthStore(context: Context) {
         withContext(Dispatchers.IO) {
             mutex.withLock {
                 val root = readRootUnlocked()
-                val account = root.optJSONObject(username) ?: return@withLock emptyList()
+                val accountKey = findAccountKeyByUsernameUnlocked(root, username) ?: return@withLock emptyList()
+                val account = root.optJSONObject(accountKey) ?: return@withLock emptyList()
                 val deletedArr = account.optJSONArray("deletedIds") ?: JSONArray()
                 val deletedSet = HashSet<String>(deletedArr.length())
                 for (i in 0 until deletedArr.length()) {
@@ -450,7 +465,7 @@ class LocalAuthStore(context: Context) {
                                             liked = vObj.optBoolean("liked", false),
                                             reactionEmoji = vObj.optString("reactionEmoji", ""),
                                             viewedAtMs = viewedAtMs,
-                                            updatedAt = Timestamp(viewedAtMs / 1000L, 0)
+                                            updatedAt = CloudTimestamp(viewedAtMs / 1000L, 0)
                                         )
                                     )
                                 }
@@ -802,7 +817,8 @@ class LocalAuthStore(context: Context) {
         withContext(Dispatchers.IO) {
             mutex.withLock {
                 val root = readRootUnlocked()
-                val account = root.optJSONObject(username) ?: return@withLock emptyList()
+                val accountKey = findAccountKeyByUsernameUnlocked(root, username) ?: return@withLock emptyList()
+                val account = root.optJSONObject(accountKey) ?: return@withLock emptyList()
                 val msgsObj = account.optJSONObject("messages") ?: return@withLock emptyList()
                 val arr = msgsObj.optJSONArray(contactId) ?: return@withLock emptyList()
                 val nowMs = System.currentTimeMillis()
@@ -886,11 +902,11 @@ class LocalAuthStore(context: Context) {
                     account.put("dob", it)
                 }
                 photoData?.let {
-                    require(it.length <= 150000) { "Profile photo is too large." }
+                    require(it.length <= 160000) { "Profile photo is too large." }
                     account.put("photoData", it)
                 }
                 bannerData?.let {
-                    require(it.length <= 150000) { "Profile banner is too large." }
+                    require(it.length <= 160000) { "Profile banner is too large." }
                     account.put("bannerData", it)
                 }
                 account.put("updatedAtSec", System.currentTimeMillis() / 1000L)
@@ -1119,7 +1135,9 @@ class LocalAuthStore(context: Context) {
         runCatching {
             mutex.withLock {
                 val root = readRootUnlocked()
-                val account = root.optJSONObject(usernameKey)
+                val accountKey = findAccountKeyByUsernameUnlocked(root, usernameKey)
+                    ?: throw IllegalStateException("Account not found.")
+                val account = root.optJSONObject(accountKey)
                     ?: throw IllegalStateException("Account not found.")
                 val validType = if (threadType == "group") "group" else "chat"
                 val rawHandle = contactUsername.trim().removePrefix("@")
@@ -1219,7 +1237,7 @@ class LocalAuthStore(context: Context) {
                 updatedContacts.put(
                     JSONObject().apply {
                         put("id", contactId)
-                        put("userId", usernameKey)
+                        put("userId", accountKey)
                         put("name", finalName)
                         put("username", cleanHandle)
                         put("phone", cleanPhone)
@@ -1255,7 +1273,7 @@ class LocalAuthStore(context: Context) {
                 messagesObj.put(contactId, JSONArray())
                 account.put("messages", messagesObj)
 
-                root.put(usernameKey, account)
+                root.put(accountKey, account)
                 writeRootUnlocked(root)
                 contactId
             }
@@ -1270,7 +1288,8 @@ class LocalAuthStore(context: Context) {
         runCatching {
             mutex.withLock {
                 val root = readRootUnlocked()
-                val account = root.optJSONObject(usernameKey) ?: return@withLock
+                val accountKey = findAccountKeyByUsernameUnlocked(root, usernameKey) ?: return@withLock
+                val account = root.optJSONObject(accountKey) ?: return@withLock
                 val contacts = account.optJSONArray("contacts") ?: return@withLock
                 for (i in 0 until contacts.length()) {
                     val obj = contacts.optJSONObject(i) ?: continue
@@ -1280,7 +1299,7 @@ class LocalAuthStore(context: Context) {
                         break
                     }
                 }
-                root.put(usernameKey, account)
+                root.put(accountKey, account)
                 writeRootUnlocked(root)
             }
         }
@@ -1303,7 +1322,9 @@ class LocalAuthStore(context: Context) {
         runCatching {
             mutex.withLock {
                 val root = readRootUnlocked()
-                val account = root.optJSONObject(usernameKey)
+                val accountKey = findAccountKeyByUsernameUnlocked(root, usernameKey)
+                    ?: throw IllegalStateException("Account not found.")
+                val account = root.optJSONObject(accountKey)
                     ?: throw IllegalStateException("Account not found.")
                 val cleanType = when (messageType) {
                     "voice", "image", "file", "call" -> messageType
@@ -1387,12 +1408,12 @@ class LocalAuthStore(context: Context) {
                 messagesObj.put(contactId, msgArr)
                 account.put("messages", messagesObj)
                 account.put("contacts", contacts)
-                root.put(usernameKey, account)
+                root.put(accountKey, account)
 
                 // Cross-account local delivery if target handle is another registered local account
                 if (validSender == "me" && targetThreadType == "chat" && targetPeerHandle.isNotBlank()) {
                     val peerKey = findAccountKeyByUsernameUnlocked(root, targetPeerHandle)
-                    if (peerKey != null && peerKey != usernameKey) {
+                    if (peerKey != null && peerKey != accountKey) {
                         val peerAccount = root.optJSONObject(peerKey)
                         if (peerAccount != null && peerAccount.optString("accountStatus", "active") != "banned") {
                             val peerUsernameHandle = peerAccount.optString("username", peerKey)
@@ -1609,7 +1630,8 @@ class LocalAuthStore(context: Context) {
         runCatching {
             mutex.withLock {
                 val root = readRootUnlocked()
-                val account = root.optJSONObject(usernameKey) ?: return@withLock
+                val accountKey = findAccountKeyByUsernameUnlocked(root, usernameKey) ?: return@withLock
+                val account = root.optJSONObject(accountKey) ?: return@withLock
                 val contacts = account.optJSONArray("contacts") ?: return@withLock
                 for (i in 0 until contacts.length()) {
                     val obj = contacts.optJSONObject(i) ?: continue
@@ -1631,7 +1653,8 @@ class LocalAuthStore(context: Context) {
                             val sContactId = mObj.optString("senderContactId", "")
                             val sMsgId = mObj.optString("senderMessageId", "")
                             if (sKey.isNotBlank() && sContactId.isNotBlank() && sMsgId.isNotBlank()) {
-                                val senderAcc = root.optJSONObject(sKey)
+                                val senderAccKey = findAccountKeyByUsernameUnlocked(root, sKey)
+                                val senderAcc = senderAccKey?.let { root.optJSONObject(it) }
                                 val senderMsgs = senderAcc?.optJSONObject("messages")?.optJSONArray(sContactId)
                                 if (senderMsgs != null) {
                                     for (j in 0 until senderMsgs.length()) {
@@ -1658,7 +1681,7 @@ class LocalAuthStore(context: Context) {
                         }
                     }
                 }
-                root.put(usernameKey, account)
+                root.put(accountKey, account)
                 writeRootUnlocked(root)
             }
         }
@@ -1672,7 +1695,8 @@ class LocalAuthStore(context: Context) {
         runCatching {
             mutex.withLock {
                 val root = readRootUnlocked()
-                val account = root.optJSONObject(usernameKey) ?: return@withLock
+                val accountKey = findAccountKeyByUsernameUnlocked(root, usernameKey) ?: return@withLock
+                val account = root.optJSONObject(accountKey) ?: return@withLock
                 val contacts = account.optJSONArray("contacts") ?: return@withLock
                 for (i in 0 until contacts.length()) {
                     val obj = contacts.optJSONObject(i) ?: continue
@@ -1682,7 +1706,7 @@ class LocalAuthStore(context: Context) {
                         break
                     }
                 }
-                root.put(usernameKey, account)
+                root.put(accountKey, account)
                 writeRootUnlocked(root)
             }
         }
@@ -1696,7 +1720,8 @@ class LocalAuthStore(context: Context) {
         runCatching {
             mutex.withLock {
                 val root = readRootUnlocked()
-                val account = root.optJSONObject(usernameKey) ?: return@withLock
+                val accountKey = findAccountKeyByUsernameUnlocked(root, usernameKey) ?: return@withLock
+                val account = root.optJSONObject(accountKey) ?: return@withLock
                 val contacts = account.optJSONArray("contacts") ?: return@withLock
                 for (i in 0 until contacts.length()) {
                     val obj = contacts.optJSONObject(i) ?: continue
@@ -1706,7 +1731,7 @@ class LocalAuthStore(context: Context) {
                         break
                     }
                 }
-                root.put(usernameKey, account)
+                root.put(accountKey, account)
                 writeRootUnlocked(root)
             }
         }
@@ -1720,7 +1745,8 @@ class LocalAuthStore(context: Context) {
         runCatching {
             mutex.withLock {
                 val root = readRootUnlocked()
-                val account = root.optJSONObject(usernameKey) ?: return@withLock
+                val accountKey = findAccountKeyByUsernameUnlocked(root, usernameKey) ?: return@withLock
+                val account = root.optJSONObject(accountKey) ?: return@withLock
                 val contacts = account.optJSONArray("contacts") ?: return@withLock
                 for (i in 0 until contacts.length()) {
                     val obj = contacts.optJSONObject(i) ?: continue
@@ -1730,7 +1756,7 @@ class LocalAuthStore(context: Context) {
                         break
                     }
                 }
-                root.put(usernameKey, account)
+                root.put(accountKey, account)
                 writeRootUnlocked(root)
             }
         }
@@ -1744,7 +1770,8 @@ class LocalAuthStore(context: Context) {
         runCatching {
             mutex.withLock {
                 val root = readRootUnlocked()
-                val account = root.optJSONObject(usernameKey) ?: return@withLock
+                val accountKey = findAccountKeyByUsernameUnlocked(root, usernameKey) ?: return@withLock
+                val account = root.optJSONObject(accountKey) ?: return@withLock
                 val contacts = account.optJSONArray("contacts") ?: return@withLock
                 for (i in 0 until contacts.length()) {
                     val obj = contacts.optJSONObject(i) ?: continue
@@ -1754,7 +1781,7 @@ class LocalAuthStore(context: Context) {
                         break
                     }
                 }
-                root.put(usernameKey, account)
+                root.put(accountKey, account)
                 writeRootUnlocked(root)
             }
         }
@@ -1768,7 +1795,8 @@ class LocalAuthStore(context: Context) {
         runCatching {
             mutex.withLock {
                 val root = readRootUnlocked()
-                val account = root.optJSONObject(usernameKey) ?: return@withLock
+                val accountKey = findAccountKeyByUsernameUnlocked(root, usernameKey) ?: return@withLock
+                val account = root.optJSONObject(accountKey) ?: return@withLock
                 val contacts = account.optJSONArray("contacts") ?: return@withLock
                 for (i in 0 until contacts.length()) {
                     val obj = contacts.optJSONObject(i) ?: continue
@@ -1778,7 +1806,7 @@ class LocalAuthStore(context: Context) {
                         break
                     }
                 }
-                root.put(usernameKey, account)
+                root.put(accountKey, account)
                 writeRootUnlocked(root)
             }
         }
@@ -1793,7 +1821,8 @@ class LocalAuthStore(context: Context) {
             val validKey = com.example.data.model.ChatThemeStyle.fromKey(themeKey).key
             mutex.withLock {
                 val root = readRootUnlocked()
-                val account = root.optJSONObject(usernameKey) ?: return@withLock
+                val accountKey = findAccountKeyByUsernameUnlocked(root, usernameKey) ?: return@withLock
+                val account = root.optJSONObject(accountKey) ?: return@withLock
                 val contacts = account.optJSONArray("contacts") ?: return@withLock
                 for (i in 0 until contacts.length()) {
                     val obj = contacts.optJSONObject(i) ?: continue
@@ -1803,7 +1832,7 @@ class LocalAuthStore(context: Context) {
                         break
                     }
                 }
-                root.put(usernameKey, account)
+                root.put(accountKey, account)
                 writeRootUnlocked(root)
             }
         }
@@ -1816,7 +1845,8 @@ class LocalAuthStore(context: Context) {
         runCatching {
             mutex.withLock {
                 val root = readRootUnlocked()
-                val account = root.optJSONObject(usernameKey) ?: return@withLock
+                val accountKey = findAccountKeyByUsernameUnlocked(root, usernameKey) ?: return@withLock
+                val account = root.optJSONObject(accountKey) ?: return@withLock
                 val contacts = account.optJSONArray("contacts") ?: return@withLock
                 for (i in 0 until contacts.length()) {
                     val obj = contacts.optJSONObject(i) ?: continue
@@ -1834,7 +1864,7 @@ class LocalAuthStore(context: Context) {
                 val messagesObj = account.optJSONObject("messages") ?: JSONObject()
                 messagesObj.put(contactId, JSONArray())
                 account.put("messages", messagesObj)
-                root.put(usernameKey, account)
+                root.put(accountKey, account)
                 writeRootUnlocked(root)
             }
         }
@@ -1850,7 +1880,8 @@ class LocalAuthStore(context: Context) {
             require(cleanName.isNotEmpty()) { "Chat name cannot be empty." }
             mutex.withLock {
                 val root = readRootUnlocked()
-                val account = root.optJSONObject(usernameKey) ?: return@withLock
+                val accountKey = findAccountKeyByUsernameUnlocked(root, usernameKey) ?: return@withLock
+                val account = root.optJSONObject(accountKey) ?: return@withLock
                 val contacts = account.optJSONArray("contacts") ?: return@withLock
                 for (i in 0 until contacts.length()) {
                     val obj = contacts.optJSONObject(i) ?: continue
@@ -1861,7 +1892,7 @@ class LocalAuthStore(context: Context) {
                         break
                     }
                 }
-                root.put(usernameKey, account)
+                root.put(accountKey, account)
                 writeRootUnlocked(root)
             }
         }
@@ -1874,7 +1905,8 @@ class LocalAuthStore(context: Context) {
         runCatching {
             mutex.withLock {
                 val root = readRootUnlocked()
-                val account = root.optJSONObject(usernameKey) ?: return@withLock
+                val accountKey = findAccountKeyByUsernameUnlocked(root, usernameKey) ?: return@withLock
+                val account = root.optJSONObject(accountKey) ?: return@withLock
                 val contacts = account.optJSONArray("contacts") ?: JSONArray()
                 val filteredContacts = JSONArray()
                 for (i in 0 until contacts.length()) {
@@ -1900,7 +1932,7 @@ class LocalAuthStore(context: Context) {
                 }
                 account.put("deletedIds", deletedArr)
 
-                root.put(usernameKey, account)
+                root.put(accountKey, account)
                 writeRootUnlocked(root)
             }
         }
@@ -1909,12 +1941,15 @@ class LocalAuthStore(context: Context) {
     suspend fun reportUserAccount(
         usernameKey: String,
         contact: ChatThread,
-        reporterUsername: String
+        reporterUsername: String,
+        reason: String = "Other"
     ): Result<ReportOutcome> = withContext(Dispatchers.IO) {
         runCatching {
-            mutex.withLock {
+            val outcome = mutex.withLock {
                 val root = readRootUnlocked()
-                val account = root.optJSONObject(usernameKey)
+                val accountKey = findAccountKeyByUsernameUnlocked(root, usernameKey)
+                    ?: throw IllegalStateException("Account not found.")
+                val account = root.optJSONObject(accountKey)
                     ?: throw IllegalStateException("Account not found.")
                 val contacts = account.optJSONArray("contacts") ?: JSONArray()
                 val reporterKey = NomiChatRepository.normalizeUsername(reporterUsername.ifBlank { usernameKey })
@@ -1960,7 +1995,19 @@ class LocalAuthStore(context: Context) {
                 targetObj.put("accountStatus", updatedStatus)
                 targetObj.put("updatedAtSec", System.currentTimeMillis() / 1000L)
 
-                root.put(usernameKey, account)
+                if (updatedStatus == "banned") {
+                    val peerKey = findAccountKeyByUsernameUnlocked(root, contact.peerUid.ifBlank { contact.username })
+                    if (peerKey != null) {
+                        root.optJSONObject(peerKey)?.apply {
+                            put("accountStatus", "banned")
+                            put("reportCount", updatedCount)
+                            put("updatedAtSec", System.currentTimeMillis() / 1000L)
+                            root.put(peerKey, this)
+                        }
+                    }
+                }
+
+                root.put(accountKey, account)
                 writeRootUnlocked(root)
 
                 val feedback = if (updatedStatus == "banned") {
@@ -1970,6 +2017,18 @@ class LocalAuthStore(context: Context) {
                 }
                 ReportOutcome(ok = true, message = feedback, status = updatedStatus, count = updatedCount)
             }
+            if (outcome.ok) {
+                appendModerationAlert(
+                    alertType = "report",
+                    reportedUid = contact.peerUid.ifBlank { contact.username },
+                    reportedUsername = contact.username.ifBlank { contact.name },
+                    reportedDisplayName = contact.name,
+                    reporterUid = usernameKey,
+                    reporterUsername = reporterUsername.ifBlank { usernameKey },
+                    reason = reason.ifBlank { "Other" }
+                )
+            }
+            outcome
         }
     }
 
@@ -1986,27 +2045,50 @@ class LocalAuthStore(context: Context) {
             require(cleanHandle.isNotBlank()) { "Username cannot be blank." }
             val cleanAppeal = appealMessage.trim().take(500)
             require(cleanAppeal.isNotBlank()) { "Appeal message cannot be blank." }
+            var resolvedUid = cleanHandle
+            var resolvedHandle = cleanHandle
+            var resolvedDisplayName = cleanHandle
             mutex.withLock {
                 val root = readRootUnlocked()
                 val accountKey = findAccountKeyByUsernameUnlocked(root, cleanHandle) ?: cleanHandle
-                val account = root.optJSONObject(accountKey) ?: return@withLock
-                val appeals = account.optJSONArray("appeals") ?: JSONArray()
-                appeals.put(
-                    JSONObject().apply {
-                        put("id", UUID.randomUUID().toString())
-                        put("appealMessage", cleanAppeal)
-                        put("aiRecommendation", aiRecommendation)
-                        put("aiRiskLevel", aiRiskLevel)
-                        put("aiAnalysis", aiAnalysis.take(350))
-                        put("aiPrompt", aiPrompt.take(250))
-                        put("status", "pending")
-                        put("createdAtMs", System.currentTimeMillis())
-                    }
-                )
-                account.put("appeals", appeals)
-                root.put(accountKey, account)
-                writeRootUnlocked(root)
+                val account = root.optJSONObject(accountKey)
+                if (account != null) {
+                    resolvedUid = account.optString("userId", accountKey)
+                    resolvedHandle = account.optString("username", cleanHandle).ifBlank { cleanHandle }
+                    resolvedDisplayName = account.optString("displayName", resolvedHandle).ifBlank { resolvedHandle }
+                    val appeals = account.optJSONArray("appeals") ?: JSONArray()
+                    appeals.put(
+                        JSONObject().apply {
+                            put("id", UUID.randomUUID().toString())
+                            put("appealMessage", cleanAppeal)
+                            put("aiRecommendation", aiRecommendation)
+                            put("aiRiskLevel", aiRiskLevel)
+                            put("aiAnalysis", aiAnalysis.take(350))
+                            put("aiPrompt", aiPrompt.take(250))
+                            put("status", "pending")
+                            put("createdAtMs", System.currentTimeMillis())
+                        }
+                    )
+                    account.put("appeals", appeals)
+                    root.put(accountKey, account)
+                    writeRootUnlocked(root)
+                }
             }
+            appendModerationAlert(
+                alertType = "appeal",
+                reportedUid = resolvedUid,
+                reportedUsername = resolvedHandle,
+                reportedDisplayName = resolvedDisplayName,
+                reporterUid = resolvedUid,
+                reporterUsername = resolvedHandle,
+                reason = "Ban Appeal",
+                appealMessage = cleanAppeal,
+                aiRecommendation = aiRecommendation.trim().uppercase().takeIf { it == "RESTORE" || it == "KEEP_BANNED" } ?: "KEEP_BANNED",
+                aiRiskLevel = aiRiskLevel.trim().uppercase().takeIf { it == "LOW" || it == "MEDIUM" || it == "HIGH" } ?: "MEDIUM",
+                aiAnalysis = aiAnalysis,
+                aiPrompt = aiPrompt
+            )
+            Unit
         }
     }
 
@@ -2044,6 +2126,7 @@ class LocalAuthStore(context: Context) {
             userId = obj.optString("userId", ""),
             displayName = obj.optString("displayName", ""),
             username = obj.optString("username", ""),
+            email = obj.optString("email", ""),
             bio = obj.optString("bio", "Dream Big... 💚"),
             dob = obj.optString("dob", "2000-01-01"),
             provider = obj.optString("provider", "username"),
@@ -2056,12 +2139,13 @@ class LocalAuthStore(context: Context) {
             maxProfileViewers = obj.optLong("maxProfileViewers", 0L).coerceIn(0L, 500L),
             online = obj.optBoolean("online", false),
             showOnlineStatus = obj.optBoolean("showOnlineStatus", true),
-            verified = false,
+            verified = obj.optBoolean("verified", false),
             premiumUnlocked = true,
             accountStatus = obj.optString("accountStatus", "active"),
+            bannedByAdmin = obj.optBoolean("bannedByAdmin", false),
             reportCount = obj.optLong("reportCount", 0L),
-            createdAt = Timestamp(createdSec, 0),
-            updatedAt = Timestamp(updatedSec, 0)
+            createdAt = CloudTimestamp(createdSec, 0),
+            updatedAt = CloudTimestamp(updatedSec, 0)
         )
     }
 
@@ -2101,8 +2185,8 @@ class LocalAuthStore(context: Context) {
             reportedBy = reporters,
             lastMessageReceiptStatus = obj.optString("lastMessageReceiptStatus", MessageReceiptStatus.SENT.key),
             lastMessageId = obj.optString("lastMessageId", ""),
-            createdAt = Timestamp(obj.optLong("createdAtSec", 0L), 0),
-            updatedAt = Timestamp(obj.optLong("updatedAtSec", 0L), 0)
+            createdAt = CloudTimestamp(obj.optLong("createdAtSec", 0L), 0),
+            updatedAt = CloudTimestamp(obj.optLong("updatedAtSec", 0L), 0)
         )
     }
 
@@ -2152,7 +2236,7 @@ class LocalAuthStore(context: Context) {
             likedByUids = likedList,
             createdAtMs = createdMs,
             expiresAtMs = obj.optLong("expiresAtMs", createdMs + STORY_DURATION_MS),
-            createdAt = Timestamp(createdMs / 1000L, 0)
+            createdAt = CloudTimestamp(createdMs / 1000L, 0)
         )
     }
 
@@ -2179,7 +2263,7 @@ class LocalAuthStore(context: Context) {
             receiptStatus = obj.optString("receiptStatus", MessageReceiptStatus.SENT.key),
             senderMessageId = if (obj.isNull("senderMessageId")) null else obj.optString("senderMessageId").takeIf { it.isNotBlank() },
             senderContactId = if (obj.isNull("senderContactId")) null else obj.optString("senderContactId").takeIf { it.isNotBlank() },
-            createdAt = Timestamp(obj.optLong("createdAtSec", 0L), 0)
+            createdAt = CloudTimestamp(obj.optLong("createdAtSec", 0L), 0)
         )
     }
 
@@ -2191,7 +2275,8 @@ class LocalAuthStore(context: Context) {
         runCatching {
             mutex.withLock {
                 val root = readRootUnlocked()
-                val account = root.optJSONObject(usernameKey) ?: return@runCatching
+                val accountKey = findAccountKeyByUsernameUnlocked(root, usernameKey) ?: return@runCatching
+                val account = root.optJSONObject(accountKey) ?: return@runCatching
                 val messagesObj = account.optJSONObject("messages") ?: return@runCatching
                 val msgArr = messagesObj.optJSONArray(contactId) ?: return@runCatching
                 val newArr = JSONArray()
@@ -2203,7 +2288,7 @@ class LocalAuthStore(context: Context) {
                 }
                 messagesObj.put(contactId, newArr)
                 account.put("messages", messagesObj)
-                root.put(usernameKey, account)
+                root.put(accountKey, account)
                 writeRootUnlocked(root)
             }
         }
@@ -2365,61 +2450,649 @@ class LocalAuthStore(context: Context) {
         }
     }
 
-    suspend fun exportAccountForFirebaseMigration(
-        usernameInput: String,
-        password: String
-    ): com.example.data.repository.NomiChatRepository.LegacyMigrationPayload? = withContext(Dispatchers.IO) {
-        val clean = NomiChatRepository.normalizeUsername(usernameInput).take(40)
-        if (clean.length < 2 || password.isEmpty()) return@withContext null
+    suspend fun upsertGoogleAccount(
+        uid: String,
+        displayName: String,
+        email: String,
+        emailVerified: Boolean,
+        preferredUsername: String = "",
+        preferredDob: String = "2000-01-01"
+    ): NomiChatRepository.UsernameAuthResult = withContext(Dispatchers.IO) {
+        val cleanUid = uid.trim().ifBlank { "google_${UUID.randomUUID().toString().take(12)}" }
+        val cleanEmail = email.trim()
+        val cleanName = displayName.trim().ifBlank {
+            cleanEmail.substringBefore('@').ifBlank { "Neon User" }
+        }.take(60)
+        val cleanDob = preferredDob.trim().ifBlank { "2000-01-01" }.take(20)
+
+        mutex.withLock {
+            val root = readRootUnlocked()
+            var existingKey: String? = findAccountKeyByUsernameUnlocked(root, cleanUid)
+            if (existingKey == null && cleanEmail.isNotBlank()) {
+                val keys = root.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val obj = root.optJSONObject(k) ?: continue
+                    if (obj.optString("email", "").equals(cleanEmail, ignoreCase = true)) {
+                        existingKey = k
+                        break
+                    }
+                }
+            }
+
+            if (existingKey != null) {
+                val acc = root.optJSONObject(existingKey)!!
+                val status = acc.optString("accountStatus", "active")
+                val bannedByAdmin = acc.optBoolean("bannedByAdmin", false)
+                val resolvedHandle = acc.optString("username", existingKey).ifBlank { existingKey }
+                val resolvedName = acc.optString("displayName", cleanName).ifBlank { cleanName }
+                val photo = if (acc.isNull("photoData")) null else acc.optString("photoData").takeIf { it.isNotBlank() }
+                if (status == "banned" || bannedByAdmin) {
+                    return@withContext NomiChatRepository.UsernameAuthResult.Banned(
+                        userId = acc.optString("userId", existingKey),
+                        username = resolvedHandle,
+                        displayName = resolvedName,
+                        photoData = photo
+                    )
+                }
+                if (cleanEmail.isNotBlank()) acc.put("email", cleanEmail)
+                if (emailVerified && cleanEmail.equals(ADMIN_GMAIL, ignoreCase = true)) {
+                    acc.put("verified", true)
+                }
+                acc.put("provider", "google")
+                acc.put("online", acc.optBoolean("showOnlineStatus", true))
+                acc.put("updatedAtSec", System.currentTimeMillis() / 1000L)
+                root.put(existingKey, acc)
+                writeRootUnlocked(root)
+                return@withContext NomiChatRepository.UsernameAuthResult.Success(
+                    userId = acc.optString("userId", existingKey),
+                    username = resolvedHandle,
+                    displayName = resolvedName,
+                    dob = acc.optString("dob", cleanDob)
+                )
+            }
+
+            val baseHandle = NomiChatRepository.normalizeUsername(
+                preferredUsername.ifBlank { cleanEmail.substringBefore('@') }.ifBlank { cleanName }
+            ).ifBlank { "user_${cleanUid.takeLast(5).lowercase()}" }.take(34)
+            var candidateHandle = baseHandle
+            var suffix = 1
+            val retired = readRetiredUsernamesUnlocked()
+            while (findAccountKeyByUsernameUnlocked(root, candidateHandle) != null || retired.contains(candidateHandle)) {
+                candidateHandle = "${baseHandle.take(30)}_${suffix++}"
+            }
+            val nowSec = System.currentTimeMillis() / 1000L
+            val accountJson = JSONObject().apply {
+                put("userId", cleanUid)
+                put("displayName", cleanName)
+                put("username", candidateHandle)
+                put("email", cleanEmail)
+                put("bio", "Dream Big... 💚")
+                put("dob", cleanDob)
+                put("provider", "google")
+                put("photoData", JSONObject.NULL)
+                put("bannerData", JSONObject.NULL)
+                put("profileVisibility", ProfileVisibilityMode.EVERYONE.key)
+                put("allowedViewerUids", JSONArray())
+                put("maxProfileViewers", 0L)
+                put("online", true)
+                put("showOnlineStatus", true)
+                put("verified", emailVerified && cleanEmail.equals(ADMIN_GMAIL, ignoreCase = true))
+                put("accountStatus", "active")
+                put("bannedByAdmin", false)
+                put("reportCount", 0L)
+                put("createdAtSec", nowSec)
+                put("updatedAtSec", nowSec)
+                put(
+                    "settings",
+                    JSONObject().apply {
+                        put("themeMode", ThemeMode.LIGHT.name)
+                        put("notificationsEnabled", true)
+                        put("smartAiEnabled", true)
+                        put("appLockPinHash", "")
+                    }
+                )
+                put("contacts", JSONArray())
+                put("messages", JSONObject())
+                put("deletedIds", JSONArray())
+                put("stories", JSONArray())
+            }
+            root.put(cleanUid, accountJson)
+            writeRootUnlocked(root)
+            NomiChatRepository.UsernameAuthResult.Success(
+                userId = cleanUid,
+                username = candidateHandle,
+                displayName = cleanName,
+                dob = cleanDob
+            )
+        }
+    }
+
+    suspend fun findAccountSummary(identifier: String): Triple<String, String, String>? = withContext(Dispatchers.IO) {
+        val clean = identifier.trim()
+        if (clean.isBlank()) return@withContext null
         mutex.withLock {
             val root = readRootUnlocked()
             val key = findAccountKeyByUsernameUnlocked(root, clean) ?: return@withContext null
-            val account = root.optJSONObject(key) ?: return@withContext null
-            val salt = account.optString("passwordSalt", "")
-            val hash = account.optString("passwordHash", "")
-            if (!PasswordHasher.verifyPassword(password, salt, hash)) return@withContext null
-            val photo = if (account.isNull("photoData")) null else account.optString("photoData").takeIf { it.isNotBlank() }
-            val banner = if (account.isNull("bannerData")) null else account.optString("bannerData").takeIf { it.isNotBlank() }
-
-            val contactsList = mutableListOf<ChatThread>()
-            val contactsArr = account.optJSONArray("contacts")
-            if (contactsArr != null) {
-                for (i in 0 until contactsArr.length()) {
-                    val cObj = contactsArr.optJSONObject(i) ?: continue
-                    contactsList.add(jsonToChatThread(cObj))
-                }
-            }
-
-            val messagesMap = mutableMapOf<String, List<ChatMessage>>()
-            val messagesObj = account.optJSONObject("messages")
-            if (messagesObj != null) {
-                val keys = messagesObj.keys()
-                while (keys.hasNext()) {
-                    val cId = keys.next()
-                    val mArr = messagesObj.optJSONArray(cId) ?: continue
-                    val mList = mutableListOf<ChatMessage>()
-                    for (i in 0 until mArr.length()) {
-                        val mObj = mArr.optJSONObject(i) ?: continue
-                        mList.add(jsonToChatMessage(mObj))
-                    }
-                    messagesMap[cId] = mList
-                }
-            }
-
-            com.example.data.repository.NomiChatRepository.LegacyMigrationPayload(
-                username = NomiChatRepository.normalizeUsername(account.optString("username", clean)),
-                displayName = account.optString("displayName", clean),
-                dob = account.optString("dob", "2000-01-01"),
-                bio = account.optString("bio", "Dream Big... 💚"),
-                photoData = photo,
-                bannerData = banner,
-                passwordSalt = salt,
-                passwordHash = hash,
-                accountStatus = account.optString("accountStatus", "active"),
-                contacts = contactsList,
-                messages = messagesMap
+            val obj = root.optJSONObject(key) ?: return@withContext null
+            Triple(
+                obj.optString("userId", key),
+                obj.optString("username", key),
+                obj.optString("displayName", obj.optString("username", key))
             )
         }
+    }
+
+    suspend fun getAccountSnapshot(identifier: String): UserProfile? = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val root = readRootUnlocked()
+            val key = findAccountKeyByUsernameUnlocked(root, identifier) ?: return@withLock null
+            val obj = root.optJSONObject(key) ?: return@withLock null
+            jsonToUserProfile(obj)
+        }
+    }
+
+    suspend fun getThreadSnapshot(userKey: String, contactId: String): ChatThread? = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val root = readRootUnlocked()
+            val key = findAccountKeyByUsernameUnlocked(root, userKey) ?: return@withLock null
+            val acc = root.optJSONObject(key) ?: return@withLock null
+            val arr = acc.optJSONArray("contacts") ?: return@withLock null
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                if (obj.optString("id") == contactId) return@withLock jsonToChatThread(obj)
+            }
+            null
+        }
+    }
+
+    suspend fun getLastSentMessageSnapshot(userKey: String, contactId: String): ChatMessage? = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val root = readRootUnlocked()
+            val key = findAccountKeyByUsernameUnlocked(root, userKey) ?: return@withLock null
+            val acc = root.optJSONObject(key) ?: return@withLock null
+            val arr = acc.optJSONObject("messages")?.optJSONArray(contactId) ?: return@withLock null
+            for (i in arr.length() - 1 downTo 0) {
+                val obj = arr.optJSONObject(i) ?: continue
+                return@withLock jsonToChatMessage(obj)
+            }
+            null
+        }
+    }
+
+    private fun readModerationAlertsUnlocked(): JSONArray {
+        if (!moderationFile.exists()) return JSONArray()
+        return runCatching {
+            val raw = moderationFile.readText()
+            if (raw.isBlank()) JSONArray() else JSONArray(raw)
+        }.getOrElse { JSONArray() }
+    }
+
+    private fun writeModerationAlertsUnlocked(arr: JSONArray) {
+        moderationFile.writeText(arr.toString())
+        moderationTick.value = moderationTick.value + 1L
+    }
+
+    suspend fun appendModerationAlert(
+        alertType: String,
+        reportedUid: String,
+        reportedUsername: String,
+        reportedDisplayName: String,
+        reporterUid: String,
+        reporterUsername: String,
+        reason: String,
+        appealMessage: String = "",
+        aiRecommendation: String = "KEEP_BANNED",
+        aiRiskLevel: String = "MEDIUM",
+        aiAnalysis: String = "",
+        aiPrompt: String = "",
+        alertId: String = "${alertType}_${reportedUsername}_${System.currentTimeMillis()}"
+    ): ModerationAlert = withContext(Dispatchers.IO) {
+        val nowMs = System.currentTimeMillis()
+        val obj = JSONObject().apply {
+            put("id", alertId)
+            put("alertType", alertType)
+            put("reportedUid", reportedUid)
+            put("reportedUsername", reportedUsername)
+            put("reportedDisplayName", reportedDisplayName)
+            put("reporterUid", reporterUid)
+            put("reporterUsername", reporterUsername)
+            put("reason", reason.take(240))
+            put("appealMessage", appealMessage.take(600))
+            put("aiRecommendation", aiRecommendation)
+            put("aiRiskLevel", aiRiskLevel)
+            put("aiAnalysis", aiAnalysis.take(400))
+            put("aiPrompt", aiPrompt.take(300))
+            put("status", "pending")
+            put("adminEmail", "")
+            put("createdAtMs", nowMs)
+            put("resolvedAtMs", 0L)
+        }
+        mutex.withLock {
+            val arr = readModerationAlertsUnlocked()
+            val next = JSONArray()
+            next.put(obj)
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                if (item.optString("id") != alertId) next.put(item)
+            }
+            writeModerationAlertsUnlocked(next)
+        }
+        jsonToModerationAlert(obj)
+    }
+
+    fun observeModerationAlerts(): Flow<List<ModerationAlert>> = moderationTick.map {
+        withContext(Dispatchers.IO) {
+            mutex.withLock {
+                val arr = readModerationAlertsUnlocked()
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        add(jsonToModerationAlert(obj))
+                    }
+                }.sortedByDescending { it.createdAtMs }
+            }
+        }
+    }
+
+    fun observeAdminUsers(): Flow<List<AdminUserRecord>> = changeTick.map {
+        withContext(Dispatchers.IO) {
+            mutex.withLock {
+                val root = readRootUnlocked()
+                val keys = root.keys()
+                buildList {
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val acc = root.optJSONObject(k) ?: continue
+                        val uid = acc.optString("userId", k)
+                        val handle = acc.optString("username", k)
+                        val photo = if (acc.isNull("photoData")) null else acc.optString("photoData").takeIf { it.isNotBlank() }
+                        add(
+                            AdminUserRecord(
+                                uid = uid,
+                                username = handle,
+                                displayName = acc.optString("displayName", handle),
+                                email = acc.optString("email", ""),
+                                photoData = photo,
+                                online = acc.optBoolean("online", false),
+                                verified = acc.optBoolean("verified", false),
+                                accountStatus = acc.optString("accountStatus", "active"),
+                                bannedByAdmin = acc.optBoolean("bannedByAdmin", false),
+                                reportCount = acc.optLong("reportCount", 0L),
+                                updatedAt = CloudTimestamp(acc.optLong("updatedAtSec", 0L), 0)
+                            )
+                        )
+                    }
+                }.sortedByDescending { it.updatedAt?.seconds ?: 0L }
+            }
+        }
+    }
+
+    suspend fun ignoreModerationAlert(alertId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            mutex.withLock {
+                val arr = readModerationAlertsUnlocked()
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    if (obj.optString("id") == alertId) {
+                        obj.put("status", "ignored")
+                        obj.put("adminEmail", ADMIN_GMAIL)
+                        obj.put("resolvedAtMs", System.currentTimeMillis())
+                        break
+                    }
+                }
+                writeModerationAlertsUnlocked(arr)
+            }
+        }
+    }
+
+    suspend fun setAccountBanState(
+        uid: String,
+        username: String,
+        banned: Boolean,
+        alertIdToResolve: String = "",
+        resolvedStatus: String = ""
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            mutex.withLock {
+                val root = readRootUnlocked()
+                val key = findAccountKeyByUsernameUnlocked(root, uid)
+                    ?: findAccountKeyByUsernameUnlocked(root, username)
+                if (key != null) {
+                    val acc = root.optJSONObject(key)
+                    if (acc != null) {
+                        acc.put("accountStatus", if (banned) "banned" else "active")
+                        acc.put("bannedByAdmin", banned)
+                        if (!banned) acc.put("reportCount", 0L)
+                        acc.put("updatedAtSec", System.currentTimeMillis() / 1000L)
+                        root.put(key, acc)
+                    }
+                }
+                val cleanHandle = NomiChatRepository.normalizeUsername(username)
+                val allKeys = root.keys()
+                while (allKeys.hasNext()) {
+                    val k = allKeys.next()
+                    val other = root.optJSONObject(k) ?: continue
+                    val contacts = other.optJSONArray("contacts") ?: continue
+                    var changed = false
+                    for (i in 0 until contacts.length()) {
+                        val c = contacts.optJSONObject(i) ?: continue
+                        if ((uid.isNotBlank() && c.optString("peerUid") == uid) ||
+                            (cleanHandle.isNotBlank() && c.optString("username").equals(cleanHandle, ignoreCase = true))
+                        ) {
+                            c.put("accountStatus", if (banned) "banned" else "active")
+                            if (!banned) {
+                                c.put("reportCount", 0L)
+                                c.put("reportedBy", JSONArray())
+                            }
+                            changed = true
+                        }
+                    }
+                    if (changed) root.put(k, other)
+                }
+                writeRootUnlocked(root)
+
+                val alerts = readModerationAlertsUnlocked()
+                var alertsChanged = false
+                val targetStatus = resolvedStatus.ifBlank { if (banned) "banned" else "recovered" }
+                val nowMs = System.currentTimeMillis()
+                for (i in 0 until alerts.length()) {
+                    val obj = alerts.optJSONObject(i) ?: continue
+                    val matchId = alertIdToResolve.isNotBlank() && obj.optString("id") == alertIdToResolve
+                    val matchUser = (uid.isNotBlank() && obj.optString("reportedUid") == uid) ||
+                        (cleanHandle.isNotBlank() && obj.optString("reportedUsername").equals(cleanHandle, ignoreCase = true))
+                    if (matchId || matchUser) {
+                        obj.put("status", targetStatus)
+                        obj.put("adminEmail", ADMIN_GMAIL)
+                        obj.put("resolvedAtMs", nowMs)
+                        alertsChanged = true
+                    }
+                }
+                if (alertsChanged) writeModerationAlertsUnlocked(alerts)
+            }
+        }
+    }
+
+    suspend fun setAccountVerifiedState(
+        uid: String,
+        username: String,
+        verified: Boolean
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            mutex.withLock {
+                val root = readRootUnlocked()
+                val key = findAccountKeyByUsernameUnlocked(root, uid)
+                    ?: findAccountKeyByUsernameUnlocked(root, username)
+                if (key != null) {
+                    val acc = root.optJSONObject(key)
+                    if (acc != null) {
+                        acc.put("verified", verified)
+                        acc.put("updatedAtSec", System.currentTimeMillis() / 1000L)
+                        root.put(key, acc)
+                    }
+                }
+                writeRootUnlocked(root)
+            }
+        }
+    }
+
+    suspend fun applyIncomingRemoteMessage(payload: JSONObject) = withContext(Dispatchers.IO) {
+        val recipientKey = payload.optString("recipientUserId").ifBlank { payload.optString("recipientUsername") }
+        val senderKey = payload.optString("senderUserId").ifBlank { payload.optString("senderUsername") }
+        val senderHandle = payload.optString("senderUsername", senderKey)
+        val senderName = payload.optString("senderDisplayName", senderHandle).ifBlank { senderHandle }
+        val text = payload.optString("text", "")
+        val messageType = payload.optString("messageType", "text")
+        val mediaData = if (payload.isNull("mediaData")) null else payload.optString("mediaData").takeIf { it.isNotBlank() }
+        val durationSec = payload.optLong("durationSec", 0L)
+        val timeLabel = payload.optString("timeLabel", currentFormattedTime()).ifBlank { currentFormattedTime() }
+        val nowSec = payload.optLong("createdAtSec", System.currentTimeMillis() / 1000L)
+        val senderMsgId = payload.optString("senderMessageId", payload.optString("messageId", ""))
+        val senderContactId = payload.optString("senderContactId", payload.optString("contactId", ""))
+        if (recipientKey.isBlank() || senderHandle.isBlank() || text.isBlank()) return@withContext
+
+        mutex.withLock {
+            val root = readRootUnlocked()
+            val resolvedKey = findAccountKeyByUsernameUnlocked(root, recipientKey) ?: return@withLock
+            val recipientAcc = root.optJSONObject(resolvedKey) ?: return@withLock
+            val existingMsgs = recipientAcc.optJSONObject("messages")
+            if (senderMsgId.isNotBlank() && existingMsgs != null) {
+                val mKeys = existingMsgs.keys()
+                while (mKeys.hasNext()) {
+                    val cId = mKeys.next()
+                    val arr = existingMsgs.optJSONArray(cId) ?: continue
+                    for (i in 0 until arr.length()) {
+                        val m = arr.optJSONObject(i) ?: continue
+                        if (m.optString("senderMessageId") == senderMsgId) return@withLock
+                    }
+                }
+            }
+            deliverToLocalPeerUnlocked(
+                peerKey = resolvedKey,
+                peerAccount = recipientAcc,
+                senderHandle = senderHandle,
+                senderDisplayName = senderName,
+                senderBio = payload.optString("senderBio", ""),
+                senderPhotoData = if (payload.isNull("senderPhotoData")) null else payload.optString("senderPhotoData").takeIf { it.isNotBlank() },
+                senderBannerData = if (payload.isNull("senderBannerData")) null else payload.optString("senderBannerData").takeIf { it.isNotBlank() },
+                visibleToPeer = true,
+                senderKey = senderKey.ifBlank { senderHandle },
+                text = text,
+                messageType = messageType,
+                mediaData = mediaData,
+                durationSec = durationSec,
+                timeLabel = timeLabel,
+                nowSec = nowSec,
+                replyToText = if (payload.isNull("replyToText")) null else payload.optString("replyToText").takeIf { it.isNotBlank() },
+                replyToSender = if (payload.isNull("replyToSender")) null else payload.optString("replyToSender").takeIf { it.isNotBlank() },
+                replyToMessageId = if (payload.isNull("replyToMessageId")) null else payload.optString("replyToMessageId").takeIf { it.isNotBlank() },
+                senderMessageId = senderMsgId,
+                senderContactId = senderContactId
+            )
+            root.put(resolvedKey, recipientAcc)
+            writeRootUnlocked(root)
+        }
+    }
+
+    suspend fun applyRemoteReceiptUpdate(payload: JSONObject) = withContext(Dispatchers.IO) {
+        val ownerKey = payload.optString("userId", "")
+        val contactId = payload.optString("contactId", "")
+        val msgId = payload.optString("messageId", "")
+        val status = payload.optString("receiptStatus", MessageReceiptStatus.DELIVERED.key)
+        if (ownerKey.isBlank() || contactId.isBlank()) return@withContext
+        mutex.withLock {
+            val root = readRootUnlocked()
+            val resolvedKey = findAccountKeyByUsernameUnlocked(root, ownerKey) ?: return@withLock
+            val acc = root.optJSONObject(resolvedKey) ?: return@withLock
+            var changed = false
+            val msgs = acc.optJSONObject("messages")?.optJSONArray(contactId)
+            if (msgs != null) {
+                for (i in 0 until msgs.length()) {
+                    val m = msgs.optJSONObject(i) ?: continue
+                    if (msgId.isBlank() || m.optString("id") == msgId || m.optString("senderMessageId") == msgId) {
+                        m.put("receiptStatus", status)
+                        changed = true
+                    }
+                }
+            }
+            val contacts = acc.optJSONArray("contacts")
+            if (contacts != null) {
+                for (i in 0 until contacts.length()) {
+                    val c = contacts.optJSONObject(i) ?: continue
+                    if (c.optString("id") == contactId) {
+                        c.put("lastMessageReceiptStatus", status)
+                        changed = true
+                    }
+                }
+            }
+            if (changed) {
+                root.put(resolvedKey, acc)
+                writeRootUnlocked(root)
+            }
+        }
+    }
+
+    suspend fun applyRemoteProfileUpdate(payload: JSONObject) = withContext(Dispatchers.IO) {
+        val targetId = payload.optString("userId").ifBlank { payload.optString("username") }
+        if (targetId.isBlank()) return@withContext
+        mutex.withLock {
+            val root = readRootUnlocked()
+            val resolvedKey = findAccountKeyByUsernameUnlocked(root, targetId)
+            if (resolvedKey != null) {
+                val acc = root.optJSONObject(resolvedKey) ?: return@withLock
+                if (payload.has("displayName")) acc.put("displayName", payload.optString("displayName"))
+                if (payload.has("username")) acc.put("username", payload.optString("username"))
+                if (payload.has("bio")) acc.put("bio", payload.optString("bio"))
+                if (payload.has("dob")) acc.put("dob", payload.optString("dob"))
+                if (payload.has("photoData")) acc.put("photoData", payload.opt("photoData"))
+                if (payload.has("bannerData")) acc.put("bannerData", payload.opt("bannerData"))
+                if (payload.has("profileVisibility")) acc.put("profileVisibility", payload.optString("profileVisibility"))
+                if (payload.has("showOnlineStatus")) acc.put("showOnlineStatus", payload.optBoolean("showOnlineStatus", true))
+                if (payload.has("online")) acc.put("online", payload.optBoolean("online", false))
+                if (payload.has("verified")) acc.put("verified", payload.optBoolean("verified", false))
+                if (payload.has("accountStatus")) acc.put("accountStatus", payload.optString("accountStatus", "active"))
+                if (payload.has("bannedByAdmin")) acc.put("bannedByAdmin", payload.optBoolean("bannedByAdmin", false))
+                acc.put("updatedAtSec", payload.optLong("updatedAtSec", System.currentTimeMillis() / 1000L))
+                root.put(resolvedKey, acc)
+            }
+            val peerHandle = payload.optString("username", "")
+            val allKeys = root.keys()
+            while (allKeys.hasNext()) {
+                val k = allKeys.next()
+                val other = root.optJSONObject(k) ?: continue
+                val contacts = other.optJSONArray("contacts") ?: continue
+                var changed = false
+                for (i in 0 until contacts.length()) {
+                    val c = contacts.optJSONObject(i) ?: continue
+                    if (c.optString("peerUid") == targetId ||
+                        (peerHandle.isNotBlank() && c.optString("username").equals(peerHandle, ignoreCase = true))
+                    ) {
+                        if (payload.has("displayName") && !c.optBoolean("customRenamed", false)) {
+                            c.put("name", payload.optString("displayName"))
+                        }
+                        if (peerHandle.isNotBlank()) c.put("username", peerHandle)
+                        if (payload.has("bio")) c.put("bio", payload.optString("bio"))
+                        if (payload.has("photoData")) c.put("photoData", payload.opt("photoData"))
+                        if (payload.has("bannerData")) c.put("bannerData", payload.opt("bannerData"))
+                        if (payload.has("online")) c.put("online", payload.optBoolean("online", false))
+                        if (payload.has("accountStatus")) c.put("accountStatus", payload.optString("accountStatus", "active"))
+                        c.put("updatedAtSec", System.currentTimeMillis() / 1000L)
+                        changed = true
+                    }
+                }
+                if (changed) root.put(k, other)
+            }
+            writeRootUnlocked(root)
+        }
+    }
+
+    suspend fun applyRemoteTypingStatus(payload: JSONObject) = withContext(Dispatchers.IO) {
+        val ownerKey = payload.optString("userId", "")
+        val contactId = payload.optString("contactId", "")
+        val typing = payload.optBoolean("typing", false)
+        if (ownerKey.isBlank() || contactId.isBlank()) return@withContext
+        mutex.withLock {
+            val root = readRootUnlocked()
+            val resolvedKey = findAccountKeyByUsernameUnlocked(root, ownerKey) ?: return@withLock
+            val acc = root.optJSONObject(resolvedKey) ?: return@withLock
+            val contacts = acc.optJSONArray("contacts") ?: return@withLock
+            for (i in 0 until contacts.length()) {
+                val c = contacts.optJSONObject(i) ?: continue
+                if (c.optString("id") == contactId) {
+                    c.put("typing", typing)
+                    root.put(resolvedKey, acc)
+                    writeRootUnlocked(root)
+                    return@withLock
+                }
+            }
+        }
+    }
+
+    suspend fun applyRemoteFullSyncSnapshot(userKey: String, payload: JSONObject) = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val root = readRootUnlocked()
+            val resolvedKey = findAccountKeyByUsernameUnlocked(root, userKey) ?: userKey
+            val current = root.optJSONObject(resolvedKey) ?: JSONObject().apply {
+                put("userId", userKey)
+                put("username", payload.optString("username", userKey))
+            }
+            payload.optJSONObject("profile")?.let { prof ->
+                val keys = prof.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    current.put(k, prof.opt(k))
+                }
+            }
+            payload.optJSONArray("contacts")?.let { remoteContacts ->
+                val localContacts = current.optJSONArray("contacts") ?: JSONArray()
+                val merged = mutableMapOf<String, JSONObject>()
+                for (i in 0 until localContacts.length()) {
+                    localContacts.optJSONObject(i)?.let { c ->
+                        val cid = c.optString("id")
+                        if (cid.isNotBlank()) merged[cid] = c
+                    }
+                }
+                for (i in 0 until remoteContacts.length()) {
+                    remoteContacts.optJSONObject(i)?.let { c ->
+                        val cid = c.optString("id")
+                        if (cid.isNotBlank()) merged[cid] = c
+                    }
+                }
+                current.put("contacts", JSONArray(merged.values.toList()))
+            }
+            payload.optJSONObject("messages")?.let { remoteMsgs ->
+                val localMsgs = current.optJSONObject("messages") ?: JSONObject()
+                val cKeys = remoteMsgs.keys()
+                while (cKeys.hasNext()) {
+                    val cid = cKeys.next()
+                    val rArr = remoteMsgs.optJSONArray(cid) ?: continue
+                    val lArr = localMsgs.optJSONArray(cid) ?: JSONArray()
+                    val msgMap = mutableMapOf<String, JSONObject>()
+                    for (i in 0 until lArr.length()) {
+                        lArr.optJSONObject(i)?.let { m ->
+                            val mid = m.optString("id")
+                            if (mid.isNotBlank()) msgMap[mid] = m
+                        }
+                    }
+                    for (i in 0 until rArr.length()) {
+                        rArr.optJSONObject(i)?.let { m ->
+                            val mid = m.optString("id")
+                            if (mid.isNotBlank()) msgMap[mid] = m
+                        }
+                    }
+                    val sorted = msgMap.values.sortedBy { it.optLong("createdAtSec", 0L) }
+                    localMsgs.put(cid, JSONArray(sorted))
+                }
+                current.put("messages", localMsgs)
+            }
+            root.put(resolvedKey, current)
+            writeRootUnlocked(root)
+        }
+    }
+
+    private fun jsonToModerationAlert(obj: JSONObject): ModerationAlert {
+        val createdMs = obj.optLong("createdAtMs", 0L)
+        return ModerationAlert(
+            id = obj.optString("id", ""),
+            alertType = obj.optString("alertType", "report"),
+            reportedUid = obj.optString("reportedUid", ""),
+            reportedUsername = obj.optString("reportedUsername", ""),
+            reportedDisplayName = obj.optString("reportedDisplayName", ""),
+            reporterUid = obj.optString("reporterUid", ""),
+            reporterUsername = obj.optString("reporterUsername", ""),
+            reason = obj.optString("reason", ""),
+            appealMessage = obj.optString("appealMessage", ""),
+            aiRecommendation = obj.optString("aiRecommendation", ""),
+            aiRiskLevel = obj.optString("aiRiskLevel", ""),
+            aiAnalysis = obj.optString("aiAnalysis", ""),
+            aiPrompt = obj.optString("aiPrompt", ""),
+            status = obj.optString("status", "pending"),
+            adminEmail = obj.optString("adminEmail", ""),
+            createdAtMs = createdMs,
+            resolvedAtMs = obj.optLong("resolvedAtMs", 0L),
+            createdAt = CloudTimestamp(createdMs / 1000L, 0),
+            updatedAt = CloudTimestamp((obj.optLong("resolvedAtMs", createdMs)) / 1000L, 0)
+        )
     }
 
     private fun currentFormattedTime(): String {

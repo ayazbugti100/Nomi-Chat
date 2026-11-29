@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Download Nomi Chat APK</title>
+  <title>Download Neon Chat APK</title>
   <style>
     * {
       box-sizing: border-box;
@@ -86,13 +86,13 @@
 </head>
 <body>
   <main class="card">
-    <h1>Nomi Chat for Android</h1>
+    <h1>Neon Chat for Android</h1>
     <p>Download the latest Android APK directly in Chrome and install it on your device.</p>
-    <a class="download-btn" href="./NomiChat.apk" download="NomiChat.apk">
-      Download NomiChat.apk
+    <a class="download-btn" href="./NeonChat.apk" download="NeonChat.apk">
+      Download NeonChat.apk
     </a>
-    <a class="direct-link" href="./NomiChat.apk" download="NomiChat.apk">
-      Direct APK link (./NomiChat.apk)
+    <a class="direct-link" href="./NeonChat.apk" download="NeonChat.apk">
+      Direct APK link (./NeonChat.apk)
     </a>
     <div class="meta">Package: com.aistudio.nomichat.kqmxzv • Version 1.0</div>
 
@@ -103,14 +103,16 @@
         Online Username Check &amp; Add
       </h2>
       <p style="font-size: 13px; margin-bottom: 12px; color: #4b5563;">
-        Verify internet and test live username validation before adding to Nomie Chat:
+        Verify internet and test live username validation before adding to Neon Chat:
       </p>
 
-      <div style="display: flex; gap: 8px; margin-bottom: 10px;">
+      <div style="display: flex; gap: 8px; margin-bottom: 4px;">
         <input
           id="username-input"
           type="text"
-          placeholder="Enter username (e.g. farhan_pro)"
+          maxlength="20"
+          placeholder="Enter username (max 20 chars)"
+          oninput="handleUsernameInput(this)"
           style="flex: 1; padding: 10px 14px; border-radius: 10px; border: 1px solid #d1d5db; font-size: 14px; outline: none;"
           onkeydown="if(event.key === 'Enter') handleUsernameAdd(this.value)"
         />
@@ -123,6 +125,10 @@
           Add
         </button>
       </div>
+      <div
+        id="username-counter"
+        style="font-size: 12px; color: #6b7280; margin-bottom: 8px; text-align: right;"
+      >0/20</div>
 
       <div
         id="username-message"
@@ -133,8 +139,27 @@
 
   <script>
     // ==========================================
-    // Nomie Chat - Online Username Check & Add Feature
+    // Neon Chat - Online Username Check & Add Feature
     // ==========================================
+    const MAX_USERNAME_LENGTH = 20;
+
+    function handleUsernameInput(inputEl) {
+      if (!inputEl) return;
+      if (inputEl.value.length > MAX_USERNAME_LENGTH) {
+        inputEl.value = inputEl.value.slice(0, MAX_USERNAME_LENGTH);
+      }
+      const len = inputEl.value.length;
+      const counterEl = document.getElementById("username-counter");
+      if (counterEl) {
+        counterEl.textContent = `${len}/${MAX_USERNAME_LENGTH}`;
+        counterEl.style.color = len >= MAX_USERNAME_LENGTH ? "#b91c1c" : "#6b7280";
+      }
+    }
+
+    document.addEventListener("DOMContentLoaded", () => {
+      handleUsernameInput(document.getElementById("username-input"));
+    });
+
     async function handleUsernameAdd(username) {
       const cleanUsername = (username || "").trim().toLowerCase();
       const messageBox = document.getElementById("username-message");
@@ -143,6 +168,13 @@
       if (!cleanUsername) {
         messageBox.style.color = "red";
         messageBox.textContent = "Please enter a username.";
+        if (typeof navigator.vibrate === "function") navigator.vibrate(100);
+        return;
+      }
+
+      if (cleanUsername.length > MAX_USERNAME_LENGTH) {
+        messageBox.style.color = "red";
+        messageBox.textContent = `Username must be ${MAX_USERNAME_LENGTH} characters or fewer.`;
         if (typeof navigator.vibrate === "function") navigator.vibrate(100);
         return;
       }

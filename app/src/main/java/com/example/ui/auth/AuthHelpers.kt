@@ -3,6 +3,7 @@ package com.example.ui.auth
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.util.Base64
 import android.util.Log
 import androidx.credentials.ClearCredentialStateRequest
 import androidx.credentials.CredentialManager
@@ -14,23 +15,14 @@ import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential.Companion.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
-import com.google.firebase.Firebase
-import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.auth.FirebaseUser
-import com.google.firebase.auth.GoogleAuthProvider
-import com.google.firebase.auth.auth
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.channels.awaitClose
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
 
-private const val TAG = "Auth"
+private const val TAG = "AuthHelpers"
 
 private tailrec fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this
@@ -38,25 +30,41 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
     else -> null
 }
 
-fun FirebaseAuth.authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
-    val listener = FirebaseAuth.AuthStateListener { auth ->
-        trySend(auth.currentUser)
-    }
-    addAuthStateListener(listener)
-    awaitClose { removeAuthStateListener(listener) }
+data class GoogleSignInAccountInfo(
+    val uid: String,
+    val email: String,
+    val emailVerified: Boolean,
+    val displayName: String,
+    val idToken: String
+)
+
+fun decodeGoogleIdTokenClaims(idToken: String): GoogleSignInAccountInfo {
+    val parts = idToken.split(".")
+    val payloadJson = if (parts.size >= 2) {
+        val decodedBytes = Base64.decode(parts[1], Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+        String(decodedBytes, Charsets.UTF_8)
+    } else "{}"
+    val obj = JSONObject(payloadJson)
+    val sub = obj.optString("sub", "guser_${System.currentTimeMillis()}")
+    val email = obj.optString("email", "")
+    val emailVerified = obj.optBoolean("email_verified", email.isNotBlank())
+    val name = obj.optString("name", email.substringBefore('@').ifBlank { "Google User" })
+    return GoogleSignInAccountInfo(
+        uid = "gusr_$sub",
+        email = email,
+        emailVerified = emailVerified,
+        displayName = name,
+        idToken = idToken
+    )
 }
 
 fun attemptAutoSignIn(
     context: Context,
     credentialManager: CredentialManager,
-    onAuthSuccess: () -> Unit,
+    onAuthSuccess: (GoogleSignInAccountInfo) -> Unit,
     onUnauthenticated: () -> Unit,
     scope: CoroutineScope
 ): kotlinx.coroutines.Job? {
-    if (Firebase.auth.currentUser != null) {
-        onAuthSuccess()
-        return null
-    }
     val clientId = try {
         context.getString(R.string.default_web_client_id)
     } catch (_: Exception) {
@@ -80,8 +88,8 @@ fun attemptAutoSignIn(
             val cred = credentialManager.getCredential(activityContext, request).credential
             if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
                 val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
-                Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
-                onAuthSuccess()
+                val accountInfo = decodeGoogleIdTokenClaims(token)
+                onAuthSuccess(accountInfo)
             } else {
                 onUnauthenticated()
             }
@@ -96,7 +104,7 @@ fun attemptAutoSignIn(
 fun onGoogleSignInClicked(
     context: Context,
     credentialManager: CredentialManager,
-    onAuthSuccess: () -> Unit,
+    onAuthSuccess: (GoogleSignInAccountInfo) -> Unit,
     onAuthError: (String) -> Unit,
     scope: CoroutineScope,
     onAuthCancelled: () -> Unit = {}
@@ -119,8 +127,8 @@ fun onGoogleSignInClicked(
             val cred = credentialManager.getCredential(activityContext, request).credential
             if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
                 val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
-                Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
-                onAuthSuccess()
+                val accountInfo = decodeGoogleIdTokenClaims(token)
+                onAuthSuccess(accountInfo)
             } else {
                 onAuthError("Unexpected credential type received.")
             }
@@ -141,10 +149,8 @@ fun signOutUser(
     scope: CoroutineScope,
     onSignOutComplete: () -> Unit = {}
 ) {
-    // Sign out of Firebase Auth immediately on the user tap so authStateFlow transitions without waiting on network or CredentialManager
-    Firebase.auth.signOut()
     onSignOutComplete()
-    CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+    scope.launch(Dispatchers.IO) {
         withTimeoutOrNull(1500L) {
             try {
                 credentialManager.clearCredentialState(ClearCredentialStateRequest())

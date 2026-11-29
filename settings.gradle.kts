@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "Nomi Chat"
+rootProject.name = "Neon Chat"
 
 include(":app")

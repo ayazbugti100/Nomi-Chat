@@ -2,19 +2,7 @@ package com.example.ui.viewmodel
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.ImageDecoder
-import android.graphics.Matrix
-import android.media.ExifInterface
-import android.media.MediaCodec
-import android.media.MediaExtractor
-import android.media.MediaFormat
-import android.media.MediaMetadataRetriever
-import android.media.MediaMuxer
 import android.net.Uri
-import android.os.Build
-import android.provider.OpenableColumns
-import android.util.Base64
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -22,6 +10,7 @@ import coil.annotation.ExperimentalCoilApi
 import coil.imageLoader
 import com.example.data.ai.BanAppealAiEvaluation
 import com.example.data.ai.SmartReplyRepository
+import com.example.data.media.MediaCompressor
 import com.example.data.model.ADMIN_GMAIL
 import com.example.data.model.AdminUserRecord
 import com.example.data.model.ChatMessage
@@ -32,6 +21,7 @@ import com.example.data.model.IncomingMessageAlert
 import com.example.data.model.MessageReceiptStatus
 import com.example.data.model.ModerationAlert
 import com.example.data.model.ProfileVisibilityMode
+import com.example.data.model.STORY_DURATION_MS
 import com.example.data.model.StoryFontStyle
 import com.example.data.model.StoryItem
 import com.example.data.model.StoryViewRecord
@@ -44,11 +34,7 @@ import com.example.data.network.NetworkStatus
 import com.example.data.preferences.UserAppPreferences
 import com.example.data.preferences.UserPreferencesRepository
 import com.example.data.repository.NomiDataSource
-import com.example.data.security.PendingAuthCredentials
-import com.example.ui.auth.authStateFlow
-import com.google.firebase.Firebase
-import com.google.firebase.auth.auth
-import com.google.firebase.firestore.FirebaseFirestoreException
+import com.example.data.websocket.WsConnectionState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -71,10 +57,6 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayOutputStream
-import java.io.File
-import java.nio.ByteBuffer
-import kotlin.math.max
 
 sealed interface UsernameSearchState {
     data object Idle : UsernameSearchState
@@ -94,6 +76,20 @@ class NomiChatViewModel(
 
     val isCloudSession: Boolean = repository.requiresInitialCloudSetup
 
+    val wsConnectionState: StateFlow<WsConnectionState> = repository.observeConnectionState()
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = WsConnectionState.LOCAL_SYNC
+        )
+
+    val pendingOutboxCount: StateFlow<Int> = repository.observePendingOutboxCount()
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = 0
+        )
+
     val networkStatus: StateFlow<NetworkStatus> = (
         networkObserver?.observe()
             ?: flowOf(NetworkStatus(isConnected = true, transportLabel = "Online"))
@@ -111,24 +107,18 @@ class NomiChatViewModel(
     private val _incomingNotificationEvents = MutableSharedFlow<IncomingMessageAlert>(extraBufferCapacity = 24)
     val incomingNotificationEvents: Flow<IncomingMessageAlert> = _incomingNotificationEvents.asSharedFlow()
 
-    val isAdminSession: StateFlow<Boolean> = Firebase.auth.authStateFlow()
-        .map { user ->
-            repository.requiresInitialCloudSetup &&
-                user != null &&
-                user.isEmailVerified &&
-                user.email.equals(ADMIN_GMAIL, ignoreCase = true)
-        }
-        .stateIn(
-            scope = viewModelScope,
-            started = SharingStarted.Eagerly,
-            initialValue = run {
-                val user = Firebase.auth.currentUser
-                repository.requiresInitialCloudSetup &&
-                    user != null &&
-                    user.isEmailVerified &&
-                    user.email.equals(ADMIN_GMAIL, ignoreCase = true)
-            }
-        )
+    val isAdminSession: StateFlow<Boolean> = combine(
+        preferencesRepository.preferencesFlow,
+        repository.observeUserProfile(currentUserId)
+    ) { prefs, profile ->
+        val email = prefs.activeEmail.trim()
+        val verified = prefs.activeEmailVerified || profile?.verified == true
+        repository.requiresInitialCloudSetup && verified && email.equals(ADMIN_GMAIL, ignoreCase = true)
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        initialValue = false
+    )
 
     private val _adminNotificationEvents = MutableSharedFlow<ModerationAlert>(extraBufferCapacity = 16)
     val adminNotificationEvents: Flow<ModerationAlert> = _adminNotificationEvents.asSharedFlow()
@@ -306,13 +296,9 @@ class NomiChatViewModel(
             UiState.Success(profile)
         }
         .catch { error ->
-            val firestoreError = generateSequence(error) { it.cause }
-                .filterIsInstance<FirebaseFirestoreException>()
-                .firstOrNull()
-            if (firestoreError == null && error is CancellationException) throw error
-            val rootError = firestoreError ?: error
-            Log.w(TAG, "Error observing profile", rootError)
-            emit(UiState.Error(rootError.message ?: "Failed to load profile"))
+            if (error is CancellationException) throw error
+            Log.w(TAG, "Error observing profile", error)
+            emit(UiState.Error(error.message ?: "Failed to load profile"))
         }
         .stateIn(
             scope = viewModelScope,
@@ -323,13 +309,9 @@ class NomiChatViewModel(
     private val allContactsState: StateFlow<UiState<List<ChatThread>>> = repository.observeContacts(currentUserId)
         .map<List<ChatThread>, UiState<List<ChatThread>>> { UiState.Success(it) }
         .catch { error ->
-            val firestoreError = generateSequence(error) { it.cause }
-                .filterIsInstance<FirebaseFirestoreException>()
-                .firstOrNull()
-            if (firestoreError == null && error is CancellationException) throw error
-            val rootError = firestoreError ?: error
-            Log.w(TAG, "Error observing contacts", rootError)
-            emit(UiState.Error(rootError.message ?: "Failed to load chats"))
+            if (error is CancellationException) throw error
+            Log.w(TAG, "Error observing contacts", error)
+            emit(UiState.Error(error.message ?: "Failed to load chats"))
         }
         .stateIn(
             scope = viewModelScope,
@@ -444,13 +426,9 @@ class NomiChatViewModel(
                 repository.observeMessages(currentUserId, contactId)
                     .map<List<ChatMessage>, UiState<List<ChatMessage>>> { UiState.Success(it) }
                     .catch { error ->
-                        val firestoreError = generateSequence(error) { it.cause }
-                            .filterIsInstance<FirebaseFirestoreException>()
-                            .firstOrNull()
-                        if (firestoreError == null && error is CancellationException) throw error
-                        val rootError = firestoreError ?: error
-                        Log.w(TAG, "Error observing messages", rootError)
-                        emit(UiState.Error(rootError.message ?: "Failed to load messages"))
+                        if (error is CancellationException) throw error
+                        Log.w(TAG, "Error observing messages", error)
+                        emit(UiState.Error(error.message ?: "Failed to load messages"))
                     }
             }
         }
@@ -585,10 +563,8 @@ class NomiChatViewModel(
         viewModelScope.launch {
             isAdminSession.collect { isAdmin ->
                 if (isAdmin) {
-                    val user = Firebase.auth.currentUser
-                    if (user != null && user.isEmailVerified && user.email.equals(ADMIN_GMAIL, ignoreCase = true)) {
-                        repository.ensureAdminConfigLocked(user.uid, user.email.orEmpty())
-                    }
+                    val prefs = preferencesRepository.preferencesFlow.first()
+                    repository.ensureAdminConfigLocked(currentUserId, prefs.activeEmail)
                 } else {
                     seenAdminAlertIds.clear()
                     _inAppAdminBanner.value = null
@@ -658,6 +634,9 @@ class NomiChatViewModel(
         _inAppAlertBanner.value = null
     }
 
+    @Volatile
+    private var lastForegroundSyncMs: Long = 0L
+
     fun setAppForeground(inForeground: Boolean) {
         isAppInForeground = inForeground
         if (inForeground) {
@@ -668,6 +647,11 @@ class NomiChatViewModel(
             presenceHeartbeatJob = viewModelScope.launch {
                 repository.setUserPresence(currentUserId, true)
                 repository.purgeExpiredStories(currentUserId)
+                val now = System.currentTimeMillis()
+                if (now - lastForegroundSyncMs >= 20_000L && currentUserId.isNotBlank()) {
+                    lastForegroundSyncMs = now
+                    launch { repository.refreshUserData(currentUserId) }
+                }
                 while (isActive) {
                     delay(PRESENCE_HEARTBEAT_MS)
                     repository.setUserPresence(currentUserId, true)
@@ -720,8 +704,6 @@ class NomiChatViewModel(
         return !status.isConnected
     }
 
-    private fun requireVerifiedOnlineConnection(): Boolean = true
-
     fun reconnectCloudSync() {
         viewModelScope.launch {
             if (isTransportCurrentlyOffline()) {
@@ -729,7 +711,7 @@ class NomiChatViewModel(
                 return@launch
             }
             val reachable = (networkObserver == null || networkObserver.verifyInternetAccess()) &&
-                repository.verifyActiveFirebaseConnection()
+                repository.verifyActiveBackendConnection()
             if (!reachable) {
                 showOfflinePopup()
                 return@launch
@@ -738,20 +720,23 @@ class NomiChatViewModel(
             ensureInitialSetup()
             startIncomingSyncLoop()
             val label = networkObserver?.currentStatus()?.transportLabel ?: networkStatus.value.transportLabel
-            _snackbarMessage.value = "Cloud sync active ($label)"
+            _snackbarMessage.value = "WebSocket sync active ($label)"
         }
+    }
+
+    fun updateWebSocketEndpoint(url: String) {
+        repository.updateWebSocketEndpoint(url)
     }
 
     private fun ensureInitialSetup() {
         if (!repository.requiresInitialCloudSetup) return
         viewModelScope.launch {
             val prefs = preferencesRepository.preferencesFlow.first()
-            val user = Firebase.auth.currentUser
-            val pendingPassword = PendingAuthCredentials.consumePassword()
+            val pendingPassword = com.example.data.security.PendingAuthCredentials.consumePassword()
             repository.ensureInitialUserSetup(
                 userId = currentUserId,
-                googleDisplayName = user?.displayName,
-                googleEmail = user?.email,
+                googleDisplayName = prefs.preferredDisplayName.ifBlank { prefs.activeUsername },
+                googleEmail = prefs.activeEmail,
                 preferredDisplayName = prefs.preferredDisplayName,
                 preferredUsername = prefs.preferredUsername,
                 preferredDob = prefs.preferredDob,
@@ -777,10 +762,6 @@ class NomiChatViewModel(
         }
     }
 
-    /**
-     * Automatically generates 3 context-aware Gemini smart replies above the input bar
-     * when a chat opens or when a new message arrives from the other party.
-     */
     private fun observeAutoSmartSuggestions() {
         viewModelScope.launch {
             combine(
@@ -821,7 +802,6 @@ class NomiChatViewModel(
 
     fun openConversation(contactId: String) {
         val target = (allContactsState.value as? UiState.Success)?.data?.firstOrNull { it.id == contactId }
-        // Completely block opening chat if the account is banned until recovered
         if (target?.isBanned == true) {
             _popupMessage.value = "This account is banned."
             return
@@ -1095,7 +1075,7 @@ class NomiChatViewModel(
         }
         viewModelScope.launch {
             val encoded = withContext(Dispatchers.IO) {
-                encodeStoryMediaDataUri(context, uri)
+                MediaCompressor.encodeChatImageDataUri(context, uri)
             }
             if (encoded == null) {
                 _snackbarMessage.value = "Unable to process selected photo."
@@ -1128,7 +1108,7 @@ class NomiChatViewModel(
         }
         viewModelScope.launch {
             val encoded = withContext(Dispatchers.IO) {
-                encodeBitmapToDataUri(bitmap)
+                MediaCompressor.encodeBitmapToChatDataUri(bitmap)
             }
             if (encoded == null) {
                 _snackbarMessage.value = "Unable to encode captured photo."
@@ -1161,7 +1141,7 @@ class NomiChatViewModel(
         }
         viewModelScope.launch {
             val fileName = withContext(Dispatchers.IO) {
-                resolveDisplayFileName(context, uri)
+                MediaCompressor.resolveDisplayFileName(context, uri)
             }
             _quickSuggestions.value = emptyList()
             repository.sendMessage(
@@ -1441,12 +1421,6 @@ class NomiChatViewModel(
             _usernameSearchState.value = UsernameSearchState.NotFound("Please enter a username.")
             return
         }
-        if (!rawClean.matches(USERNAME_FORMAT_REGEX)) {
-            _usernameSearchState.value = UsernameSearchState.NotFound(
-                "No spaces or special characters allowed (use letters, numbers, _, ., -)."
-            )
-            return
-        }
         val clean = com.example.data.repository.NomiChatRepository.exactUsernameOrNull(username)
         if (clean == null) {
             _usernameSearchState.value = UsernameSearchState.NotFound("Account Not Found")
@@ -1493,12 +1467,6 @@ class NomiChatViewModel(
         val rawClean = username.trim().removePrefix("@").lowercase()
         if (rawClean.isEmpty()) {
             _usernameSearchState.value = UsernameSearchState.NotFound("Please enter a username.")
-            return
-        }
-        if (!rawClean.matches(USERNAME_FORMAT_REGEX)) {
-            _usernameSearchState.value = UsernameSearchState.NotFound(
-                "No spaces or special characters allowed (use letters, numbers, _, ., -)."
-            )
             return
         }
         val clean = com.example.data.repository.NomiChatRepository.exactUsernameOrNull(username)
@@ -1660,7 +1628,7 @@ class NomiChatViewModel(
             _isUploadingPhoto.value = true
             try {
                 val encoded = withContext(Dispatchers.IO) {
-                    encodeAvatarDataUri(context, uri)
+                    MediaCompressor.encodeAvatarDataUri(context, uri)
                 }
                 if (encoded == null) {
                     _snackbarMessage.value = "Unable to process selected image."
@@ -1687,7 +1655,7 @@ class NomiChatViewModel(
             _isUploadingBanner.value = true
             try {
                 val encoded = withContext(Dispatchers.IO) {
-                    encodeBannerDataUri(context, uri)
+                    MediaCompressor.encodeBannerDataUri(context, uri)
                 }
                 if (encoded == null) {
                     _snackbarMessage.value = "Unable to process selected banner image."
@@ -1854,9 +1822,9 @@ class NomiChatViewModel(
                     withContext(Dispatchers.IO) {
                         val mime = context.contentResolver.getType(uri).orEmpty().lowercase()
                         if (mime.startsWith("video/")) {
-                            encodeVideoStoryDataUri(context, uri)
+                            MediaCompressor.encodeVideoStoryDataUri(context, uri)
                         } else {
-                            encodeStoryMediaDataUri(context, uri) to "image"
+                            MediaCompressor.encodeStoryImageDataUri(context, uri) to "image"
                         }
                     }
                 } else {
@@ -2014,288 +1982,10 @@ class NomiChatViewModel(
         _authRejectionMessage.value = null
     }
 
-    private fun decodeSampledBitmap(context: Context, uri: Uri, maxDim: Int): Bitmap? {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            val decodedFast = runCatching {
-                val source = ImageDecoder.createSource(context.contentResolver, uri)
-                ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
-                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                    val srcW = info.size.width
-                    val srcH = info.size.height
-                    if (srcW > 0 && srcH > 0) {
-                        val longest = max(srcW, srcH)
-                        if (longest > maxDim) {
-                            val scale = maxDim.toFloat() / longest.toFloat()
-                            decoder.setTargetSize(
-                                (srcW * scale).toInt().coerceAtLeast(1),
-                                (srcH * scale).toInt().coerceAtLeast(1)
-                            )
-                        }
-                    }
-                }
-            }.getOrNull()
-            if (decodedFast != null) return decodedFast
-        }
-        return decodeLegacySampledBitmap(context, uri, maxDim)
-    }
-
-    private fun decodeLegacySampledBitmap(context: Context, uri: Uri, maxDim: Int): Bitmap? {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        context.contentResolver.openInputStream(uri)?.use { stream ->
-            BitmapFactory.decodeStream(stream, null, bounds)
-        } ?: return null
-        val srcW = bounds.outWidth
-        val srcH = bounds.outHeight
-        if (srcW <= 0 || srcH <= 0) return null
-
-        var inSampleSize = 1
-        while ((srcW / (inSampleSize * 2)) >= maxDim || (srcH / (inSampleSize * 2)) >= maxDim) {
-            inSampleSize *= 2
-        }
-        val decodeOpts = BitmapFactory.Options().apply {
-            this.inSampleSize = inSampleSize
-            inPreferredConfig = Bitmap.Config.RGB_565
-        }
-        val decoded = context.contentResolver.openInputStream(uri)?.use { stream ->
-            BitmapFactory.decodeStream(stream, null, decodeOpts)
-        } ?: return null
-
-        val rotationDegrees = runCatching {
-            context.contentResolver.openInputStream(uri)?.use { exifStream ->
-                when (
-                    ExifInterface(exifStream).getAttributeInt(
-                        ExifInterface.TAG_ORIENTATION,
-                        ExifInterface.ORIENTATION_NORMAL
-                    )
-                ) {
-                    ExifInterface.ORIENTATION_ROTATE_90 -> 90f
-                    ExifInterface.ORIENTATION_ROTATE_180 -> 180f
-                    ExifInterface.ORIENTATION_ROTATE_270 -> 270f
-                    else -> 0f
-                }
-            } ?: 0f
-        }.getOrDefault(0f)
-
-        return if (rotationDegrees != 0f) {
-            val matrix = Matrix().apply { postRotate(rotationDegrees) }
-            val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
-            if (rotated !== decoded) decoded.recycle()
-            rotated
-        } else {
-            decoded
-        }
-    }
-
-    private fun encodeAvatarDataUri(context: Context, uri: Uri): String? {
-        val original = decodeSampledBitmap(context, uri, maxDim = 280) ?: return null
-        return try {
-            compressBitmapUnderLimit(original, initialMaxDim = 280, minMaxDim = 80, maxChars = 110_000)
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to encode avatar image", e)
-            null
-        } finally {
-            if (!original.isRecycled) original.recycle()
-        }
-    }
-
-    private fun encodeStoryMediaDataUri(context: Context, uri: Uri): String? {
-        val original = decodeSampledBitmap(context, uri, maxDim = 720) ?: return null
-        return try {
-            encodeBitmapToDataUri(original)
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to encode story media", e)
-            null
-        } finally {
-            if (!original.isRecycled) original.recycle()
-        }
-    }
-
-    private fun encodeVideoStoryDataUri(context: Context, uri: Uri): Pair<String?, String> {
-        // 1. If the raw MP4 fits comfortably within Firestore's 1 MiB document budget, encode directly
-        val directBytes = runCatching {
-            context.contentResolver.openInputStream(uri)?.use { stream ->
-                val buffer = ByteArrayOutputStream()
-                val chunk = ByteArray(16_384)
-                var total = 0
-                while (true) {
-                    val read = stream.read(chunk)
-                    if (read <= 0) break
-                    total += read
-                    if (total > MAX_STORY_VIDEO_RAW_BYTES) return@use null
-                    buffer.write(chunk, 0, read)
-                }
-                buffer.toByteArray()
-            }
-        }.getOrNull()
-        if (directBytes != null && directBytes.isNotEmpty()) {
-            val encoded = "data:video/mp4;base64," + Base64.encodeToString(directBytes, Base64.NO_WRAP)
-            if (encoded.length <= MAX_STORY_MEDIA_DATA_CHARS) {
-                return encoded to "video"
-            }
-        }
-
-        // 2. Trim/remux tracks cleanly to fit compact cloud sync budget using MediaExtractor + MediaMuxer
-        val trimmedFile = File(context.cacheDir, "story_trim_${System.currentTimeMillis()}.mp4")
-        val extractor = MediaExtractor()
-        var muxer: MediaMuxer? = null
-        var muxerStarted = false
-        try {
-            extractor.setDataSource(context, uri, null)
-            muxer = MediaMuxer(trimmedFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-            val trackMap = mutableMapOf<Int, Int>()
-            var hasVideoTrack = false
-            for (i in 0 until extractor.trackCount) {
-                val format = extractor.getTrackFormat(i)
-                val mime = format.getString(MediaFormat.KEY_MIME).orEmpty()
-                if (mime.startsWith("video/") || mime.startsWith("audio/")) {
-                    val dstIdx = muxer.addTrack(format)
-                    trackMap[i] = dstIdx
-                    extractor.selectTrack(i)
-                    if (mime.startsWith("video/")) hasVideoTrack = true
-                }
-            }
-            if (hasVideoTrack && trackMap.isNotEmpty()) {
-                muxer.start()
-                muxerStarted = true
-                val byteBuffer = ByteBuffer.allocate(256 * 1024)
-                val bufferInfo = MediaCodec.BufferInfo()
-                var accumulatedBytes = 0L
-                while (true) {
-                    val sampleTrack = extractor.sampleTrackIndex
-                    if (sampleTrack < 0) break
-                    val sampleSize = extractor.readSampleData(byteBuffer, 0)
-                    if (sampleSize < 0) break
-                    if (accumulatedBytes + sampleSize > MAX_STORY_VIDEO_TRIM_BYTES) break
-                    val dstIdx = trackMap[sampleTrack]
-                    if (dstIdx != null) {
-                        bufferInfo.offset = 0
-                        bufferInfo.size = sampleSize
-                        bufferInfo.presentationTimeUs = extractor.sampleTime.coerceAtLeast(0L)
-                        bufferInfo.flags = extractor.sampleFlags
-                        muxer.writeSampleData(dstIdx, byteBuffer, bufferInfo)
-                        accumulatedBytes += sampleSize
-                    }
-                    extractor.advance()
-                }
-                if (muxerStarted) {
-                    runCatching { muxer.stop() }
-                    muxerStarted = false
-                }
-                val bytes = trimmedFile.takeIf { it.exists() && it.length() in 1..MAX_STORY_VIDEO_RAW_BYTES }
-                    ?.readBytes()
-                if (bytes != null && bytes.isNotEmpty()) {
-                    val encoded = "data:video/mp4;base64," + Base64.encodeToString(bytes, Base64.NO_WRAP)
-                    if (encoded.length <= MAX_STORY_MEDIA_DATA_CHARS) {
-                        return encoded to "video"
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Video remux trim fallback to frame", e)
-        } finally {
-            if (muxerStarted) runCatching { muxer?.stop() }
-            runCatching { muxer?.release() }
-            runCatching { extractor.release() }
-            runCatching { trimmedFile.delete() }
-        }
-
-        // 3. Poster-frame JPEG fallback so large unsupported videos still share cleanly
-        val posterBitmap = runCatching {
-            val retriever = MediaMetadataRetriever()
-            try {
-                retriever.setDataSource(context, uri)
-                retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-            } finally {
-                runCatching { retriever.release() }
-            }
-        }.getOrNull()
-        return if (posterBitmap != null) {
-            encodeBitmapToDataUri(posterBitmap) to "image"
-        } else {
-            null to "image"
-        }
-    }
-
-    private fun encodeBitmapToDataUri(original: Bitmap): String? {
-        return compressBitmapUnderLimit(original, initialMaxDim = 720, minMaxDim = 140, maxChars = 200_000)
-    }
-
-    private fun resolveDisplayFileName(context: Context, uri: Uri): String {
-        val queried = runCatching {
-            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-                ?.use { cursor ->
-                    if (cursor.moveToFirst()) {
-                        val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                        if (idx >= 0) cursor.getString(idx) else null
-                    } else null
-                }
-        }.getOrNull()
-        return queried?.trim()?.takeIf { it.isNotBlank() }?.take(80)
-            ?: uri.lastPathSegment?.substringAfterLast('/')?.take(80)
-            ?: "Document"
-    }
-
-    private fun encodeBannerDataUri(context: Context, uri: Uri): String? {
-        val original = decodeSampledBitmap(context, uri, maxDim = 560) ?: return null
-        return try {
-            compressBitmapUnderLimit(original, initialMaxDim = 560, minMaxDim = 120, maxChars = 120_000)
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to encode banner image", e)
-            null
-        } finally {
-            if (!original.isRecycled) original.recycle()
-        }
-    }
-
-    private fun compressBitmapUnderLimit(
-        original: Bitmap,
-        initialMaxDim: Int,
-        minMaxDim: Int,
-        maxChars: Int
-    ): String? {
-        return try {
-            var maxDim = initialMaxDim
-            var bestCandidate: String? = null
-            val baos = ByteArrayOutputStream(32_768)
-            while (maxDim >= minMaxDim) {
-                val scale = maxDim.toFloat() / max(original.width, original.height).toFloat()
-                val targetW = if (scale < 1f) (original.width * scale).toInt().coerceAtLeast(1) else original.width
-                val targetH = if (scale < 1f) (original.height * scale).toInt().coerceAtLeast(1) else original.height
-                val scaled = if (targetW == original.width && targetH == original.height) {
-                    original
-                } else {
-                    Bitmap.createScaledBitmap(original, targetW, targetH, true)
-                }
-                var quality = 78
-                while (quality >= 24) {
-                    baos.reset()
-                    scaled.compress(Bitmap.CompressFormat.JPEG, quality, baos)
-                    val candidate = "data:image/jpeg;base64," + Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
-                    bestCandidate = candidate
-                    if (candidate.length <= maxChars) {
-                        if (scaled !== original) scaled.recycle()
-                        return candidate
-                    }
-                    quality -= 18
-                }
-                if (scaled !== original) scaled.recycle()
-                maxDim = (maxDim * 2) / 3
-            }
-            bestCandidate?.takeIf { it.length <= maxChars + 20_000 }
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to compress bitmap media", e)
-            null
-        }
-    }
-
     private companion object {
         const val TAG = "NomiChatVM"
         const val STOP_TIMEOUT_MILLIS = 5000L
         const val PRESENCE_HEARTBEAT_MS = 60_000L
         const val STORY_EXPIRY_CHECK_MS = 30_000L
-        const val MAX_STORY_VIDEO_RAW_BYTES = 650_000
-        const val MAX_STORY_VIDEO_TRIM_BYTES = 600_000L
-        const val MAX_STORY_MEDIA_DATA_CHARS = 900_000
-        val USERNAME_FORMAT_REGEX = Regex("^[a-z0-9_.-]+$")
     }
 }

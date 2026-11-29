@@ -14,12 +14,19 @@ import com.example.data.model.StoryViewRecord
 import com.example.data.model.ThemeMode
 import com.example.data.model.UserProfile
 import com.example.data.model.UserSetupOutcome
+import com.example.data.websocket.WsConnectionState
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 
 interface NomiDataSource {
     val requiresInitialCloudSetup: Boolean
     val incomingAlerts: Flow<IncomingMessageAlert> get() = emptyFlow()
+
+    fun observeConnectionState(): Flow<WsConnectionState> = emptyFlow()
+
+    fun observePendingOutboxCount(): Flow<Int> = emptyFlow()
+
+    fun updateWebSocketEndpoint(url: String) {}
 
     fun observeUserProfile(userId: String): Flow<UserProfile?>
 
@@ -170,7 +177,7 @@ interface NomiDataSource {
 
     suspend fun onNetworkReconnected() {}
 
-    suspend fun verifyActiveFirebaseConnection(): Boolean = true
+    suspend fun verifyActiveBackendConnection(): Boolean = true
 
     suspend fun markThreadRead(userId: String, contactId: String): Result<Unit>
 

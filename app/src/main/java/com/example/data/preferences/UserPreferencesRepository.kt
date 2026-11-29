@@ -26,6 +26,9 @@ data class UserAppPreferences(
     val returningIdentifier: String = "",
     val activeUsername: String = "",
     val activeUserId: String = "",
+    val activeEmail: String = "",
+    val activeEmailVerified: Boolean = false,
+    val wsServerUrl: String = "",
     val appLockPinHash: String = ""
 ) {
     val isAppLockEnabled: Boolean get() = appLockPinHash.isNotBlank()
@@ -45,6 +48,9 @@ class UserPreferencesRepository(private val context: Context) {
         val RETURNING_IDENTIFIER = stringPreferencesKey("returning_identifier")
         val ACTIVE_USERNAME = stringPreferencesKey("active_username")
         val ACTIVE_USER_ID = stringPreferencesKey("active_user_id")
+        val ACTIVE_EMAIL = stringPreferencesKey("active_email")
+        val ACTIVE_EMAIL_VERIFIED = booleanPreferencesKey("active_email_verified")
+        val WS_SERVER_URL = stringPreferencesKey("ws_server_url")
         val APP_LOCK_PIN_HASH = stringPreferencesKey("app_lock_pin_hash")
     }
 
@@ -64,6 +70,9 @@ class UserPreferencesRepository(private val context: Context) {
             returningIdentifier = prefs[Keys.RETURNING_IDENTIFIER] ?: "",
             activeUsername = prefs[Keys.ACTIVE_USERNAME] ?: "",
             activeUserId = prefs[Keys.ACTIVE_USER_ID] ?: "",
+            activeEmail = prefs[Keys.ACTIVE_EMAIL] ?: "",
+            activeEmailVerified = prefs[Keys.ACTIVE_EMAIL_VERIFIED] ?: false,
+            wsServerUrl = prefs[Keys.WS_SERVER_URL] ?: "",
             appLockPinHash = prefs[Keys.APP_LOCK_PIN_HASH] ?: ""
         )
     }
@@ -78,6 +87,10 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun setSmartAiEnabled(enabled: Boolean) {
         dataStore.edit { it[Keys.SMART_AI_ENABLED] = enabled }
+    }
+
+    suspend fun setWsServerUrl(url: String) {
+        dataStore.edit { it[Keys.WS_SERVER_URL] = url.trim() }
     }
 
     suspend fun savePreferredSignInIdentity(
@@ -102,10 +115,17 @@ class UserPreferencesRepository(private val context: Context) {
         }
     }
 
-    suspend fun saveActiveSession(userId: String, username: String) {
+    suspend fun saveActiveSession(
+        userId: String,
+        username: String,
+        email: String = "",
+        emailVerified: Boolean = false
+    ) {
         dataStore.edit { prefs ->
             prefs[Keys.ACTIVE_USER_ID] = userId.trim()
             prefs[Keys.ACTIVE_USERNAME] = username.trim().lowercase()
+            prefs[Keys.ACTIVE_EMAIL] = email.trim()
+            prefs[Keys.ACTIVE_EMAIL_VERIFIED] = emailVerified
         }
     }
 

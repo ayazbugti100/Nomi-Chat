@@ -100,6 +100,7 @@ import com.example.data.model.ProfileVisibilityMode
 import com.example.data.model.ThemeMode
 import com.example.data.model.UserProfile
 import com.example.data.network.NetworkStatus
+import com.example.data.websocket.WsConnectionState
 import com.example.ui.components.AvatarCircle
 import com.example.ui.components.computeImageCacheKey
 import com.example.ui.components.resolveImageModel
@@ -138,6 +139,8 @@ fun ProfileScreen(
     onLogoutClick: () -> Unit,
     networkStatus: NetworkStatus = NetworkStatus(),
     isCloudSession: Boolean = false,
+    wsConnectionState: WsConnectionState = WsConnectionState.LOCAL_SYNC,
+    pendingOutboxCount: Int = 0,
     onReconnectSyncClick: () -> Unit = {},
     onConnectGoogleSyncClick: () -> Unit = {},
     isUploadingBanner: Boolean = false,
@@ -742,20 +745,18 @@ fun ProfileScreen(
                                     onClick = onOpenAddContact
                                 )
                             }
-                            if (matchesQuery("cloud sync", "sync", "backup")) {
+                            if (matchesQuery("cloud sync", "sync", "backup", "websocket")) {
                                 if (needsDivider) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
                                 SettingItemRow(
-                                    icon = if (isCloudSession && networkStatus.isConnected) Icons.Default.CloudDone else Icons.Default.CloudOff,
-                                    title = if (isCloudSession) "Cloud Sync (${networkStatus.transportLabel})" else "Cloud Sync (Local Mode)",
+                                    icon = if (networkStatus.isConnected) Icons.Default.CloudDone else Icons.Default.CloudOff,
+                                    title = "WebSocket Real-Time (${wsConnectionState.label})",
                                     subtitle = when {
-                                        isCloudSession && networkStatus.isConnected -> "Real-time sync active • Pull or tap to refresh"
-                                        isCloudSession -> "Offline • Auto-syncs when internet returns"
-                                        else -> "Tap to sign in with Google for multi-phone sync"
+                                        pendingOutboxCount > 0 -> "Queued: $pendingOutboxCount updates waiting to sync"
+                                        networkStatus.isConnected -> "Live real-time sync active • Auto-reconnect enabled"
+                                        else -> "Offline • Queued locally until connection returns"
                                     },
                                     testTag = "cloud_sync_row",
-                                    onClick = {
-                                        if (isCloudSession) onReconnectSyncClick() else onConnectGoogleSyncClick()
-                                    }
+                                    onClick = onReconnectSyncClick
                                 )
                             }
                         }
@@ -875,18 +876,6 @@ private fun ProfileBannerCard(
                         modifier = Modifier.fillMaxSize()
                     )
                 }
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(
-                            Brush.verticalGradient(
-                                colors = listOf(
-                                    Color.Transparent,
-                                    Color.Black.copy(alpha = 0.28f)
-                                )
-                            )
-                        )
-                )
             } else {
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     val w = size.width
@@ -914,7 +903,7 @@ private fun ProfileBannerCard(
                     .padding(10.dp)
                     .testTag("add_banner_button"),
                 shape = RoundedCornerShape(16.dp),
-                color = Color.Black.copy(alpha = 0.48f),
+                color = Color.Black.copy(alpha = 0.34f),
                 border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f))
             ) {
                 Row(

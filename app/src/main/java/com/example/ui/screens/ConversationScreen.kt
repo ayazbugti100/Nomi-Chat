@@ -300,7 +300,8 @@ fun ConversationScreen(
         // WhatsApp-style Top Header with Live Contact Banner
         EmeraldWaveHeader(
             modifier = Modifier.fillMaxWidth(),
-            bannerData = contact.bannerData
+            bannerData = contact.bannerData,
+            showScrim = true
         ) {
             Row(
                 modifier = Modifier

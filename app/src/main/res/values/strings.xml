@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">Nomi Chat</string>
+    <string name="app_name">Neon Chat</string>
     <string name="brand_tagline">Fast, Smart &amp; Secure Messaging</string>
     <string name="sign_in_google">Sign in with Google</string>
     <string name="signing_in">Signing in…</string>
@@ -78,5 +78,6 @@
     <string name="call_more">More</string>
     <string name="call_share">Share</string>
     <string name="call_end">End</string>
+    <string name="default_web_client_id">neon-chat-client-id.apps.googleusercontent.com</string>
 </resources>
 

@@ -37,7 +37,7 @@ object MessageNotificationHelper {
                 "Incoming Messages",
                 NotificationManager.IMPORTANCE_HIGH
             ).apply {
-                description = "Alerts with sound for new Nomi Chat messages"
+                description = "Alerts with sound for new Neon Chat messages"
                 enableVibration(true)
                 setSound(soundUri, audioAttributes)
             }

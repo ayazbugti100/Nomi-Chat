@@ -1,10 +1,26 @@
 package com.example.data.model
 
 import androidx.annotation.Keep
-import com.google.firebase.Timestamp
-import com.google.firebase.firestore.DocumentId
-import com.google.firebase.firestore.IgnoreExtraProperties
-import com.google.firebase.firestore.ServerTimestamp
+
+data class CloudTimestamp(
+    val seconds: Long = 0L,
+    val nanoseconds: Int = 0
+) : Comparable<CloudTimestamp> {
+    override fun compareTo(other: CloudTimestamp): Int {
+        val secCmp = seconds.compareTo(other.seconds)
+        return if (secCmp != 0) secCmp else nanoseconds.compareTo(other.nanoseconds)
+    }
+
+    companion object {
+        fun now(): CloudTimestamp {
+            val ms = System.currentTimeMillis()
+            return CloudTimestamp(
+                seconds = ms / 1000L,
+                nanoseconds = ((ms % 1000L) * 1_000_000L).toInt()
+            )
+        }
+    }
+}
 
 const val BAN_REPORT_LIMIT = 10L
 const val STORY_DURATION_MS = 86_400_000L
@@ -43,9 +59,8 @@ enum class ProfileVisibilityMode(
 }
 
 @Keep
-@IgnoreExtraProperties
 data class UserProfile(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val userId: String = "",
     val displayName: String = "",
     val username: String = "",
@@ -70,14 +85,13 @@ data class UserProfile(
     val notificationsEnabled: Boolean? = null,
     val smartAiEnabled: Boolean? = null,
     val appLockPinHash: String = "",
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val createdAt: CloudTimestamp? = null,
+    val updatedAt: CloudTimestamp? = null
 )
 
 @Keep
-@IgnoreExtraProperties
 data class UserDirectoryEntry(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val ownerUid: String? = null,
     val username: String = "",
     val displayName: String = "",
@@ -95,8 +109,8 @@ data class UserDirectoryEntry(
     val reportCount: Long = 0L,
     val reportedByUids: List<String> = emptyList(),
     val bannedByAdmin: Boolean = false,
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val createdAt: CloudTimestamp? = null,
+    val updatedAt: CloudTimestamp? = null
 )
 
 enum class ChatThemeStyle(
@@ -118,9 +132,8 @@ enum class ChatThemeStyle(
 }
 
 @Keep
-@IgnoreExtraProperties
 data class ChatThread(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val userId: String = "",
     val name: String = "",
     val username: String = "",
@@ -151,8 +164,8 @@ data class ChatThread(
     val reportedBy: List<String> = emptyList(),
     val lastMessageReceiptStatus: String = "sent",
     val lastMessageId: String = "",
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val createdAt: CloudTimestamp? = null,
+    val updatedAt: CloudTimestamp? = null
 ) {
     val isBanned: Boolean get() = accountStatus == "banned"
 }
@@ -222,9 +235,8 @@ enum class StoryFontStyle(
 }
 
 @Keep
-@IgnoreExtraProperties
 data class StoryItem(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val userId: String = "",
     val authorName: String = "",
     val authorUsername: String = "",
@@ -245,13 +257,12 @@ data class StoryItem(
     val likedByUids: List<String> = emptyList(),
     val createdAtMs: Long = 0L,
     val expiresAtMs: Long = 0L,
-    @ServerTimestamp val createdAt: Timestamp? = null
+    val createdAt: CloudTimestamp? = null
 )
 
 @Keep
-@IgnoreExtraProperties
 data class StoryViewRecord(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val viewerUid: String = "",
     val viewerName: String = "",
     val viewerUsername: String = "",
@@ -259,7 +270,7 @@ data class StoryViewRecord(
     val liked: Boolean = false,
     val reactionEmoji: String = "",
     val viewedAtMs: Long = 0L,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val updatedAt: CloudTimestamp? = null
 )
 
 data class StoryStickerOverlay(
@@ -374,9 +385,8 @@ object StoryOverlayCodec {
 }
 
 @Keep
-@IgnoreExtraProperties
 data class ChatMessage(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val userId: String = "",
     val contactId: String = "",
     val sender: String = "me",
@@ -393,7 +403,7 @@ data class ChatMessage(
     val receiptStatus: String = "sent",
     val senderMessageId: String? = null,
     val senderContactId: String? = null,
-    @ServerTimestamp val createdAt: Timestamp? = null
+    val createdAt: CloudTimestamp? = null
 )
 
 data class ReportOutcome(
@@ -412,9 +422,8 @@ data class IncomingMessageAlert(
 )
 
 @Keep
-@IgnoreExtraProperties
 data class ModerationAlert(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val alertType: String = "report",
     val reportedUid: String = "",
     val reportedUsername: String = "",
@@ -432,25 +441,23 @@ data class ModerationAlert(
     val adminEmail: String = "",
     val createdAtMs: Long = 0L,
     val resolvedAtMs: Long = 0L,
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val createdAt: CloudTimestamp? = null,
+    val updatedAt: CloudTimestamp? = null
 )
 
 @Keep
-@IgnoreExtraProperties
 data class AdminLockConfig(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val lockedGmail: String = ADMIN_GMAIL,
     val adminUid: String = "",
     val enabled: Boolean = true,
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val createdAt: CloudTimestamp? = null,
+    val updatedAt: CloudTimestamp? = null
 )
 
 @Keep
-@IgnoreExtraProperties
 data class AdminUserRecord(
-    @DocumentId val uid: String = "",
+    val uid: String = "",
     val username: String = "",
     val displayName: String = "",
     val email: String = "",
@@ -461,7 +468,7 @@ data class AdminUserRecord(
     val accountStatus: String = "active",
     val reportCount: Long = 0L,
     val bannedByAdmin: Boolean = false,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val updatedAt: CloudTimestamp? = null
 ) {
     val isBanned: Boolean get() = accountStatus == "banned" || bannedByAdmin
 }

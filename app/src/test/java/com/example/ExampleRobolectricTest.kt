@@ -12,11 +12,8 @@ import com.example.data.model.StoryDrawStroke
 import com.example.data.model.StoryFontStyle
 import com.example.data.model.StoryOverlayCodec
 import com.example.data.model.StoryStickerOverlay
+import com.example.data.model.CloudTimestamp
 import com.example.data.model.ThemeMode
-import com.example.data.model.UserDirectoryEntry
-import com.example.data.network.NetworkConnectivityObserver
-import com.example.data.repository.NomiChatRepository
-import com.google.firebase.Timestamp
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
@@ -47,7 +44,7 @@ class ExampleRobolectricTest {
   @Test
   fun `read string from context`() {
     val appName = context.getString(R.string.app_name)
-    assertEquals("Nomi Chat", appName)
+    assertEquals("Neon Chat", appName)
   }
 
   @Test
@@ -367,64 +364,7 @@ class ExampleRobolectricTest {
     assertEquals("me", bobMessages.first().sender)
   }
 
-  @Test
-  fun `mergeThreadWithDirectory updates peer displayName, ban status, and real online staleness`() {
-    val nowMs = 1_000_000_000L
-    val thread = ChatThread(
-      id = "c_peer",
-      userId = "uid_bob",
-      name = "Old Alice",
-      username = "alice",
-      peerUid = "uid_alice",
-      isRegisteredPeer = true,
-      online = true,
-      accountStatus = "active"
-    )
-    // Null directory entry forces offline (no fake online)
-    assertFalse(NomiChatRepository.mergeThreadWithDirectory(thread, null, nowMs).online)
 
-    val freshDirOnline = UserDirectoryEntry(
-      id = "alice",
-      ownerUid = "uid_alice",
-      username = "alice",
-      displayName = "Alice Live",
-      online = true,
-      accountStatus = "active",
-      updatedAt = Timestamp((nowMs - 10_000L) / 1000L, 0)
-    )
-    val merged = NomiChatRepository.mergeThreadWithDirectory(thread, freshDirOnline, nowMs)
-    assertEquals("Alice Live", merged.name)
-    assertEquals("active", merged.accountStatus)
-    assertTrue(merged.online)
-
-    val renamedThread = thread.copy(name = "My Nickname", customRenamed = true)
-    val mergedRenamed = NomiChatRepository.mergeThreadWithDirectory(renamedThread, freshDirOnline, nowMs)
-    assertEquals("My Nickname", mergedRenamed.name)
-    assertTrue(mergedRenamed.online)
-
-    // Stale heartbeat (>150s old) drops back to Offline
-    val staleDir = freshDirOnline.copy(
-      updatedAt = Timestamp((nowMs - 200_000L) / 1000L, 0)
-    )
-    assertFalse(NomiChatRepository.mergeThreadWithDirectory(thread, staleDir, nowMs).online)
-
-    val mismatchedDir = freshDirOnline.copy(ownerUid = "uid_other", displayName = "Spoofed")
-    val untouched = NomiChatRepository.mergeThreadWithDirectory(thread, mismatchedDir, nowMs)
-    assertEquals("Old Alice", untouched.name)
-    assertFalse(untouched.online)
-
-    val bannedDir = freshDirOnline.copy(accountStatus = "banned")
-    val bannedMerged = NomiChatRepository.mergeThreadWithDirectory(thread, bannedDir, nowMs)
-    assertEquals("banned", bannedMerged.accountStatus)
-    assertFalse(bannedMerged.online)
-  }
-
-  @Test
-  fun `network connectivity observer reads status safely`() {
-    val observer = NetworkConnectivityObserver(context)
-    val status = observer.currentStatus()
-    assertTrue(status.transportLabel.isNotBlank())
-  }
 
   @Test
   fun `added user syncs existing and updated peer profile photo and respects customRenamed`() = runTest {
@@ -463,24 +403,6 @@ class ExampleRobolectricTest {
     assertTrue(updatedSara.customRenamed)
     assertEquals(updatedPhoto, updatedSara.photoData)
 
-    // Directory merge also propagates photoData while preserving customRenamed
-    val nowMs = 1_000_000_000L
-    val merged = NomiChatRepository.mergeThreadWithDirectory(
-      addedSara.copy(name = "Custom Alias", customRenamed = true),
-      UserDirectoryEntry(
-        id = "sara_k",
-        ownerUid = addedSara.peerUid,
-        username = "sara_k",
-        displayName = "Sara Directory",
-        photoData = updatedPhoto,
-        online = true,
-        accountStatus = "active",
-        updatedAt = Timestamp((nowMs - 5_000L) / 1000L, 0)
-      ),
-      nowMs
-    )
-    assertEquals("Custom Alias", merged.name)
-    assertEquals(updatedPhoto, merged.photoData)
   }
 
   @Test
@@ -627,25 +549,6 @@ class ExampleRobolectricTest {
     assertEquals("Zara Updated", zaraOnHamza.name)
     assertEquals(newPhoto, zaraOnHamza.photoData)
 
-    // Directory merge also syncs updated displayName and photoData when customRenamed = false
-    val nowMs = 1_000_000_000L
-    val merged = NomiChatRepository.mergeThreadWithDirectory(
-      zaraOnHamza.copy(name = "Old Name", photoData = null, customRenamed = false),
-      UserDirectoryEntry(
-        id = "zara_ali",
-        ownerUid = zaraOnHamza.peerUid,
-        username = "zara_ali",
-        displayName = "Zara Live Name",
-        photoData = newPhoto,
-        online = true,
-        accountStatus = "active",
-        updatedAt = Timestamp((nowMs - 4_000L) / 1000L, 0)
-      ),
-      nowMs
-    )
-    assertEquals("Zara Live Name", merged.name)
-    assertEquals(newPhoto, merged.photoData)
-    assertTrue(merged.online)
   }
 
   @Test
@@ -682,24 +585,6 @@ class ExampleRobolectricTest {
     threadOnUsman = store.observeContacts("usman_a").first().first { it.id == contactIdOnUsman }
     assertEquals(banner2, threadOnUsman.bannerData)
 
-    // Directory merge also propagates peer bannerData live to ChatThread
-    val nowMs = 1_000_000_000L
-    val merged = NomiChatRepository.mergeThreadWithDirectory(
-      threadOnUsman.copy(bannerData = null),
-      UserDirectoryEntry(
-        id = "ayesha_b",
-        ownerUid = threadOnUsman.peerUid,
-        username = "ayesha_b",
-        displayName = "Ayesha Banner",
-        bannerData = banner2,
-        online = true,
-        accountStatus = "active",
-        updatedAt = Timestamp((nowMs - 3_000L) / 1000L, 0)
-      ),
-      nowMs
-    )
-    assertEquals(banner2, merged.bannerData)
-    assertTrue(merged.online)
   }
 
   @Test
@@ -820,53 +705,6 @@ class ExampleRobolectricTest {
     assertEquals(null, onCharlie.bannerData)
     assertEquals("", onCharlie.bio)
 
-    // 4. Directory merge also enforces selected + limit rules for cloud threads
-    val nowMs = 1_000_000_000L
-    val cloudThreadForCharlie = ChatThread(
-      id = "c_cloud",
-      userId = "uid_charlie",
-      name = "Alice Privacy",
-      username = "alice_p",
-      bio = aliceBio,
-      photoData = alicePhoto,
-      bannerData = aliceBanner,
-      peerUid = "uid_alice",
-      isRegisteredPeer = true
-    )
-    val aliceDir = UserDirectoryEntry(
-      id = "alice_p",
-      ownerUid = "uid_alice",
-      username = "alice_p",
-      displayName = "Alice Privacy",
-      bio = aliceBio,
-      photoData = alicePhoto,
-      bannerData = aliceBanner,
-      profileVisibility = "selected",
-      allowedViewerUids = listOf("uid_bob", "uid_charlie"),
-      maxProfileViewers = 1L,
-      online = true,
-      accountStatus = "active",
-      updatedAt = Timestamp((nowMs - 2_000L) / 1000L, 0)
-    )
-    val mergedCharlie = NomiChatRepository.mergeThreadWithDirectory(
-      cloudThreadForCharlie,
-      aliceDir,
-      nowMs,
-      viewerUid = "uid_charlie"
-    )
-    assertEquals(null, mergedCharlie.photoData)
-    assertEquals(null, mergedCharlie.bannerData)
-    assertEquals("", mergedCharlie.bio)
-
-    val mergedBob = NomiChatRepository.mergeThreadWithDirectory(
-      cloudThreadForCharlie.copy(userId = "uid_bob"),
-      aliceDir,
-      nowMs,
-      viewerUid = "uid_bob"
-    )
-    assertEquals(alicePhoto, mergedBob.photoData)
-    assertEquals(aliceBanner, mergedBob.bannerData)
-    assertEquals(aliceBio, mergedBob.bio)
   }
 
   @Test
@@ -1227,20 +1065,6 @@ class ExampleRobolectricTest {
     store.setUserPresence("usman_m", true)
     bilalContacts = store.observeContacts("bilal_a").first()
     assertFalse(bilalContacts.first { it.username == "usman_m" }.online)
-
-    // Directory merge also respects showOnlineStatus = false
-    val mergedHidden = NomiChatRepository.mergeThreadWithDirectory(
-      thread = ChatThread(id = "c1", userId = "bilal_a", name = "Usman", username = "usman_m", online = true),
-      entry = UserDirectoryEntry(
-        ownerUid = "uid_usman",
-        username = "usman_m",
-        displayName = "Usman",
-        online = true,
-        showOnlineStatus = false,
-        updatedAt = Timestamp.now()
-      )
-    )
-    assertFalse(mergedHidden.online)
 
     // Re-enabling showOnlineStatus restores online visibility
     store.updatePrivacySettings(

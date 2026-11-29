@@ -23,16 +23,15 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.platform.testTag
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.NotificationsActive
@@ -59,7 +58,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -74,9 +72,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.data.ai.SmartReplyRepository
-import com.example.data.local.LocalAuthOutcome
 import com.example.data.local.LocalAuthStore
-import com.example.data.local.LocalNomiRepository
 import com.example.data.model.AuthFlowMode
 import com.example.data.model.ChatPillFilter
 import com.example.data.model.IncomingMessageAlert
@@ -87,10 +83,12 @@ import com.example.data.network.NetworkConnectivityObserver
 import com.example.data.preferences.UserAppPreferences
 import com.example.data.preferences.UserPreferencesRepository
 import com.example.data.repository.NomiChatRepository
-import com.example.firebase.configureAppCheck
+import com.example.data.security.PendingAuthCredentials
+import com.example.data.websocket.NeonWebSocketManager
+import com.example.data.websocket.WsConnectionState
 import com.example.notifications.MessageNotificationHelper
 import com.example.ui.auth.AuthScreen
-import com.example.ui.auth.authStateFlow
+import com.example.ui.auth.GoogleSignInAccountInfo
 import com.example.ui.auth.onGoogleSignInClicked
 import com.example.ui.auth.signOutUser
 import com.example.ui.components.NomiBottomBar
@@ -123,12 +121,6 @@ import com.example.ui.theme.MintLight
 import com.example.ui.theme.MintOnlineGlow
 import com.example.ui.theme.NomiChatTheme
 import com.example.ui.viewmodel.NomiChatViewModel
-import com.google.firebase.Firebase
-import com.google.firebase.auth.auth
-import com.example.data.security.PendingAuthCredentials
-import com.google.firebase.firestore.FirebaseFirestore
-import com.google.firebase.firestore.FirebaseFirestoreSettings
-import com.google.firebase.firestore.PersistentCacheSettings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -143,19 +135,16 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // STEP 1: Configure App Check & Notification Channel before UI operations
-        configureAppCheck(this, intent)
         MessageNotificationHelper.ensureChannel(applicationContext)
         notificationContactIdState = intent?.getStringExtra(MessageNotificationHelper.EXTRA_CONTACT_ID)
         notificationOpenAdminState = intent?.getBooleanExtra(MessageNotificationHelper.EXTRA_OPEN_ADMIN_ALERTS, false) == true
 
-        // STEP 2: Enable Edge-to-Edge and launch Compose UI
         enableEdgeToEdge()
         setContent {
             val appContext = applicationContext
             val prefsRepo = remember(appContext) { UserPreferencesRepository(appContext) }
             val prefs by prefsRepo.preferencesFlow.collectAsStateWithLifecycle(
-                initialValue = com.example.data.preferences.UserAppPreferences()
+                initialValue = UserAppPreferences()
             )
 
             NomiChatTheme(themeMode = prefs.themeMode) {
@@ -212,8 +201,7 @@ fun AppNavigation(
     val networkStatus by remember(networkObserver) {
         networkObserver.observe()
     }.collectAsStateWithLifecycle(initialValue = networkObserver.currentStatus())
-    val auth = remember { Firebase.auth }
-    val currentUser by auth.authStateFlow().collectAsStateWithLifecycle(initialValue = auth.currentUser)
+
     val prefsOrNull by remember(preferencesRepository) {
         preferencesRepository.preferencesFlow.map<UserAppPreferences, UserAppPreferences?> { it }
     }.collectAsStateWithLifecycle(initialValue = null)
@@ -231,50 +219,52 @@ fun AppNavigation(
     }
 
     val prefs = prefsOrNull
-    val user = currentUser
     val activeUserId = prefs?.activeUserId.orEmpty()
     val activeUsername = prefs?.activeUsername.orEmpty()
-    val hasPersistedUsernameSession = user == null && activeUserId.startsWith("usr_") && activeUsername.isNotBlank()
-    var activeUsernameSession by remember(activeUserId, activeUsername) {
-        mutableStateOf(
-            if (hasPersistedUsernameSession) activeUserId to activeUsername else null
+
+    var activeSessionState by remember(activeUserId, activeUsername) {
+        mutableStateOf<Pair<String, String>?>(
+            if (activeUserId.isNotBlank() && activeUsername.isNotBlank()) activeUserId to activeUsername else null
         )
     }
 
-    LaunchedEffect(user, activeUserId, activeUsername) {
-        if (user == null && activeUserId.startsWith("usr_") && activeUsername.isNotBlank()) {
-            activeUsernameSession = activeUserId to activeUsername
-            val db = NomiChatRepository.getPersistentDb(appContext)
-            when (val outcome = NomiChatRepository.validateUsernameSession(db, activeUserId, activeUsername)) {
+    LaunchedEffect(activeUserId, activeUsername) {
+        if (activeUserId.isNotBlank() && activeUsername.isNotBlank()) {
+            activeSessionState = activeUserId to activeUsername
+            val outcome = NomiChatRepository.validateUsernameSession(LocalAuthStore(appContext), activeUserId, activeUsername)
+            when (outcome) {
                 is NomiChatRepository.UsernameAuthResult.Success -> {
-                    activeUsernameSession = outcome.userId to outcome.username
-                    if (outcome.username != activeUsername) {
+                    activeSessionState = outcome.userId to outcome.username
+                    if (outcome.username != activeUsername || outcome.userId != activeUserId) {
                         preferencesRepository.saveActiveSession(outcome.userId, outcome.username)
                     }
                 }
                 is NomiChatRepository.UsernameAuthResult.Banned -> {
-                    // Keep shell attached so BannedAccountAppealScreen renders immediately with appeal submission
-                    activeUsernameSession = outcome.userId to outcome.username
+                    activeSessionState = outcome.userId to outcome.username
                 }
                 is NomiChatRepository.UsernameAuthResult.Error -> {
-                    activeUsernameSession = null
+                    activeSessionState = null
                     preferencesRepository.saveActiveSession("", "")
                     globalAuthError = outcome.message
                 }
             }
-        } else if (user == null && activeUserId.isBlank() && activeUsername.isNotBlank()) {
-            // Migrate legacy local-only activeUsername session if it already exists on Firebase, else prompt login
-            val db = NomiChatRepository.getPersistentDb(appContext)
-            val resolved = NomiChatRepository.resolveAccountUidByUsername(db, activeUsername)
+        } else if (activeUserId.isBlank() && activeUsername.isNotBlank()) {
+            val resolved = NomiChatRepository.resolveAccountUidByUsername(LocalAuthStore(appContext), activeUsername)
             if (resolved != null) {
                 preferencesRepository.saveActiveSession(resolved.first, activeUsername)
-                activeUsernameSession = resolved.first to activeUsername
+                activeSessionState = resolved.first to activeUsername
             } else {
                 preferencesRepository.saveActiveSession("", "")
-                activeUsernameSession = null
+                activeSessionState = null
             }
         } else {
-            activeUsernameSession = null
+            activeSessionState = null
+        }
+    }
+
+    LaunchedEffect(prefs?.wsServerUrl) {
+        prefs?.wsServerUrl?.let { url ->
+            NeonWebSocketManager.getInstance(appContext).updateEndpoint(url)
         }
     }
 
@@ -290,55 +280,17 @@ fun AppNavigation(
                     CircularProgressIndicator(color = EmeraldMid)
                 }
             }
-            user != null -> {
-                val uid = user.uid
-                key("cloud_$uid") {
+            activeSessionState != null -> {
+                val (sessionUid, sessionHandle) = activeSessionState!!
+                key("session_$sessionUid") {
                     val viewModel: NomiChatViewModel = viewModel(
-                        key = "cloud_$uid",
+                        key = "session_$sessionUid",
                         factory = viewModelFactory {
                             initializer {
                                 val app = checkNotNull(this[APPLICATION_KEY])
-                                val db = NomiChatRepository.getPersistentDb(app)
-                                NomiChatViewModel(
-                                    repository = NomiChatRepository(db),
-                                    smartReplyRepository = SmartReplyRepository(),
-                                    preferencesRepository = UserPreferencesRepository(app),
-                                    currentUserId = uid,
-                                    networkObserver = networkObserver
-                                )
-                            }
-                        }
-                    )
-                    NomiChatMainShell(
-                        viewModel = viewModel,
-                        preferencesRepository = preferencesRepository,
-                        currentThemeMode = themeMode,
-                        bottomTab = bottomTab,
-                        pendingNotificationContactId = pendingNotificationContactId,
-                        onConsumedNotificationContactId = onConsumedNotificationContactId,
-                        pendingOpenAdminAlerts = pendingOpenAdminAlerts,
-                        onConsumedOpenAdminAlerts = onConsumedOpenAdminAlerts,
-                        onSelectBottomTab = { bottomTab = it },
-                        onResetToAuth = { bottomTab = MainBottomTab.CHATS },
-                        onShowGlobalPopup = { message -> globalPopupMessage = message },
-                        onAuthRejected = { reason -> globalAuthError = reason },
-                        activeGlobalPopupMessage = globalPopupMessage,
-                        onDialogShowsPopup = { suppressRootPopup = it }
-                    )
-                }
-            }
-            activeUsernameSession != null -> {
-                val (sessionUid, sessionHandle) = activeUsernameSession!!
-                key("username_$sessionUid") {
-                    val viewModel: NomiChatViewModel = viewModel(
-                        key = "username_$sessionUid",
-                        factory = viewModelFactory {
-                            initializer {
-                                val app = checkNotNull(this[APPLICATION_KEY])
-                                val db = NomiChatRepository.getPersistentDb(app)
                                 NomiChatViewModel(
                                     repository = NomiChatRepository(
-                                        db = db,
+                                        context = app,
                                         sessionUserId = sessionUid,
                                         sessionUsername = sessionHandle
                                     ),
@@ -354,14 +306,14 @@ fun AppNavigation(
                         viewModel = viewModel,
                         preferencesRepository = preferencesRepository,
                         currentThemeMode = themeMode,
-                        bottomTab = bottomTab,
                         pendingNotificationContactId = pendingNotificationContactId,
                         onConsumedNotificationContactId = onConsumedNotificationContactId,
                         pendingOpenAdminAlerts = pendingOpenAdminAlerts,
                         onConsumedOpenAdminAlerts = onConsumedOpenAdminAlerts,
+                        bottomTab = bottomTab,
                         onSelectBottomTab = { bottomTab = it },
                         onResetToAuth = {
-                            activeUsernameSession = null
+                            activeSessionState = null
                             bottomTab = MainBottomTab.CHATS
                         },
                         onShowGlobalPopup = { message -> globalPopupMessage = message },
@@ -394,9 +346,39 @@ fun AppNavigation(
                             returningIdentifier = if (mode == AuthFlowMode.RETURNING_LOGIN) directUsername else ""
                         )
                         preferencesRepository.saveActiveSession(directUserId, directUsername)
-                        activeUsernameSession = directUserId to directUsername
+                        activeSessionState = directUserId to directUsername
                         globalAuthError = null
                         bottomTab = MainBottomTab.CHATS
+                    },
+                    onGoogleAuthSuccess = { accountInfo: GoogleSignInAccountInfo ->
+                        val authResult = NomiChatRepository.loginGoogleAccount(
+                            store = LocalAuthStore(appContext),
+                            wsManager = NeonWebSocketManager.getInstance(appContext),
+                            uid = accountInfo.uid,
+                            displayName = accountInfo.displayName,
+                            email = accountInfo.email,
+                            emailVerified = accountInfo.emailVerified,
+                            preferredUsername = prefs.preferredUsername,
+                            preferredDob = prefs.preferredDob.ifBlank { "2000-01-01" }
+                        )
+                        if (authResult is NomiChatRepository.UsernameAuthResult.Success) {
+                            preferencesRepository.saveActiveSession(
+                                userId = authResult.userId,
+                                username = authResult.username,
+                                email = authResult.email,
+                                emailVerified = authResult.emailVerified
+                            )
+                            activeSessionState = authResult.userId to authResult.username
+                            globalAuthError = null
+                        } else if (authResult is NomiChatRepository.UsernameAuthResult.Banned) {
+                            preferencesRepository.saveActiveSession(
+                                userId = authResult.userId,
+                                username = authResult.username
+                            )
+                            activeSessionState = authResult.userId to authResult.username
+                        } else if (authResult is NomiChatRepository.UsernameAuthResult.Error) {
+                            globalAuthError = authResult.message
+                        }
                     },
                     onAuthSuccess = {
                         globalAuthError = null
@@ -419,11 +401,11 @@ private fun NomiChatMainShell(
     viewModel: NomiChatViewModel,
     preferencesRepository: UserPreferencesRepository,
     currentThemeMode: ThemeMode,
-    bottomTab: MainBottomTab,
     pendingNotificationContactId: String? = null,
     onConsumedNotificationContactId: () -> Unit = {},
     pendingOpenAdminAlerts: Boolean = false,
     onConsumedOpenAdminAlerts: () -> Unit = {},
+    bottomTab: MainBottomTab,
     onSelectBottomTab: (MainBottomTab) -> Unit,
     onResetToAuth: () -> Unit,
     onShowGlobalPopup: (String) -> Unit,
@@ -526,6 +508,8 @@ private fun NomiChatMainShell(
     val totalUnreadCount by viewModel.totalUnreadCount.collectAsStateWithLifecycle()
     val usernameSearchState by viewModel.usernameSearchState.collectAsStateWithLifecycle()
     val networkStatus by viewModel.networkStatus.collectAsStateWithLifecycle()
+    val wsConnectionState by viewModel.wsConnectionState.collectAsStateWithLifecycle()
+    val pendingOutboxCount by viewModel.pendingOutboxCount.collectAsStateWithLifecycle()
     val activeStories by viewModel.activeStoriesState.collectAsStateWithLifecycle()
     val seenStoryIds by viewModel.seenStoryIdsState.collectAsStateWithLifecycle()
     val isPostingStory by viewModel.isPostingStory.collectAsStateWithLifecycle()
@@ -680,12 +664,10 @@ private fun NomiChatMainShell(
                     runCatching { preferencesRepository.clearPendingSignInFlow() }
                     runCatching { preferencesRepository.saveActiveSession("", "") }
                 }
-                if (Firebase.auth.currentUser != null) {
-                    signOutUser(
-                        credentialManager = credentialManager,
-                        scope = scope
-                    )
-                }
+                signOutUser(
+                    credentialManager = credentialManager,
+                    scope = scope
+                )
             }
         )
         return
@@ -698,12 +680,10 @@ private fun NomiChatMainShell(
             viewModel.clearAuthRejection()
             onResetToAuth()
             preferencesRepository.saveActiveSession("", "")
-            if (Firebase.auth.currentUser != null) {
-                signOutUser(
-                    credentialManager = credentialManager,
-                    scope = scope
-                )
-            }
+            signOutUser(
+                credentialManager = credentialManager,
+                scope = scope
+            )
         }
     }
 
@@ -844,6 +824,8 @@ private fun NomiChatMainShell(
                         themeMode = currentThemeMode,
                         notificationsEnabled = prefs.notificationsEnabled,
                         isAppLockEnabled = prefs.isAppLockEnabled,
+                        wsConnectionState = wsConnectionState,
+                        pendingOutboxCount = pendingOutboxCount,
                         onBackToChats = {
                             onSelectBottomTab(MainBottomTab.CHATS)
                             viewModel.selectPillFilter(ChatPillFilter.CHATS)
@@ -922,8 +904,30 @@ private fun NomiChatMainShell(
                                     onGoogleSignInClicked(
                                         context = context,
                                         credentialManager = credentialManager,
-                                        onAuthSuccess = {
-                                            onShowGlobalPopup("Cloud Sync connected!")
+                                        onAuthSuccess = { accountInfo ->
+                                            scope.launch {
+                                                val authResult = NomiChatRepository.loginGoogleAccount(
+                                                    store = LocalAuthStore(context),
+                                                    wsManager = NeonWebSocketManager.getInstance(context),
+                                                    uid = accountInfo.uid,
+                                                    displayName = accountInfo.displayName,
+                                                    email = accountInfo.email,
+                                                    emailVerified = accountInfo.emailVerified,
+                                                    preferredUsername = prefs.preferredUsername,
+                                                    preferredDob = prefs.preferredDob.ifBlank { "2000-01-01" }
+                                                )
+                                                if (authResult is NomiChatRepository.UsernameAuthResult.Success) {
+                                                    preferencesRepository.saveActiveSession(
+                                                        userId = authResult.userId,
+                                                        username = authResult.username,
+                                                        email = authResult.email,
+                                                        emailVerified = authResult.emailVerified
+                                                    )
+                                                    onShowGlobalPopup("Cloud Sync connected!")
+                                                } else if (authResult is NomiChatRepository.UsernameAuthResult.Error) {
+                                                    onShowGlobalPopup(authResult.message)
+                                                }
+                                            }
                                         },
                                         onAuthError = { msg ->
                                             onShowGlobalPopup(msg)

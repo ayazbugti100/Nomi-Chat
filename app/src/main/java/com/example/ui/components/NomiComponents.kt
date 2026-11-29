@@ -83,13 +83,16 @@ fun computeImageCacheKey(
     versionTag: String? = null
 ): String {
     val trimmed = raw?.trim().orEmpty()
-    var hash = -0x340d631b7bdddcdbL // 64-bit FNV-1a offset basis (0xcbf29ce484222325UL)
-    val prime = 0x100000001b3L
+    var hash1 = -0x340d631b7bdddcdbL // 64-bit FNV-1a offset basis
+    val prime1 = 0x100000001b3L
+    var hash2 = 0x517cc1b727220a95L
     for (i in trimmed.indices) {
-        hash = (hash xor trimmed[i].code.toLong()) * prime
+        val code = trimmed[i].code.toLong()
+        hash1 = (hash1 xor code) * prime1
+        hash2 = (hash2 * 31L) xor (code + i.toLong() * 131L)
     }
     val versionPart = versionTag?.takeIf { it.isNotBlank() }?.let { "_$it" }.orEmpty()
-    return "${prefix}_${trimmed.length}_${hash.toString(16)}$versionPart"
+    return "${prefix}_${trimmed.length}_${hash1.toString(16)}_${hash2.toString(16)}$versionPart"
 }
 
 @Composable
@@ -141,6 +144,7 @@ fun resolveImageModel(raw: String?): Any? {
 fun EmeraldWaveHeader(
     modifier: Modifier = Modifier,
     bannerData: String? = null,
+    showScrim: Boolean = false,
     content: @Composable BoxScope.() -> Unit
 ) {
     val wave1 = remember { Path() }
@@ -176,19 +180,21 @@ fun EmeraldWaveHeader(
                     modifier = Modifier.matchParentSize()
                 )
             }
-            Box(
-                modifier = Modifier
-                    .matchParentSize()
-                    .background(
-                        brush = Brush.verticalGradient(
-                            colors = listOf(
-                                Color.Black.copy(alpha = 0.56f),
-                                Color.Black.copy(alpha = 0.38f),
-                                Color.Black.copy(alpha = 0.66f)
+            if (showScrim) {
+                Box(
+                    modifier = Modifier
+                        .matchParentSize()
+                        .background(
+                            brush = Brush.verticalGradient(
+                                colors = listOf(
+                                    Color.Black.copy(alpha = 0.40f),
+                                    Color.Black.copy(alpha = 0.16f),
+                                    Color.Black.copy(alpha = 0.42f)
+                                )
                             )
                         )
-                    )
-            )
+                )
+            }
         } else {
             Canvas(modifier = Modifier.matchParentSize()) {
                 val w = size.width
@@ -639,6 +645,27 @@ fun sanitizeUsernameInput(
     return UsernameSanitizationResult(
         value = trimmedToCap,
         hadDisallowedInput = disallowed
+    )
+}
+
+fun handleUsernameInput(
+    raw: String,
+    maxLength: Int = 20
+): UsernameSanitizationResult {
+    var disallowed = false
+    val sb = StringBuilder(raw.length)
+    raw.forEach { ch ->
+        if (ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' || ch == '_') {
+            sb.append(ch.lowercaseChar())
+        } else {
+            disallowed = true
+        }
+    }
+    val trimmed = if (sb.length > maxLength) sb.substring(0, maxLength) else sb.toString()
+    val hasForbidden = trimmed.isNotEmpty() && !trimmed.matches(Regex("^[a-zA-Z0-9_]*$"))
+    return UsernameSanitizationResult(
+        value = trimmed,
+        hadDisallowedInput = disallowed || hasForbidden
     )
 }
 
