@@ -49,6 +49,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -87,12 +88,14 @@ import com.example.data.security.PendingAuthCredentials
 import com.example.data.websocket.NeonWebSocketManager
 import com.example.data.websocket.WsConnectionState
 import com.example.notifications.MessageNotificationHelper
+import com.example.webrtc.CallSessionState
 import com.example.ui.auth.AuthScreen
 import com.example.ui.auth.GoogleSignInAccountInfo
 import com.example.ui.auth.onGoogleSignInClicked
 import com.example.ui.auth.signOutUser
 import com.example.ui.components.NomiBottomBar
 import com.example.ui.components.SmallFloatingPopup
+import com.example.ui.screens.WebRtcCallScreenOverlay
 import com.example.ui.screens.AddContactDialog
 import com.example.ui.screens.AdminModerationScreen
 import com.example.ui.screens.AppLockOverlay
@@ -123,6 +126,7 @@ import com.example.ui.theme.NomiChatTheme
 import com.example.ui.viewmodel.NomiChatViewModel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.map
@@ -210,6 +214,9 @@ fun AppNavigation(
     var suppressRootPopup by remember { mutableStateOf(false) }
     var globalAuthError by remember { mutableStateOf<String?>(null) }
     var bottomTab by remember { mutableStateOf(MainBottomTab.CHATS) }
+    var sessionEpoch by remember { mutableIntStateOf(0) }
+    val appIoScope = remember { CoroutineScope(SupervisorJob() + Dispatchers.IO) }
+    var logoutClearJob by remember { mutableStateOf<Job?>(null) }
 
     LaunchedEffect(globalPopupMessage) {
         if (!globalPopupMessage.isNullOrBlank()) {
@@ -280,9 +287,10 @@ fun AppNavigation(
             }
             activeSessionState != null -> {
                 val (sessionUid, sessionHandle) = activeSessionState!!
-                key("session_$sessionUid") {
+                val sessionKey = "session_${sessionUid}_$sessionEpoch"
+                key(sessionKey) {
                     val viewModel: NomiChatViewModel = viewModel(
-                        key = "session_$sessionUid",
+                        key = sessionKey,
                         factory = viewModelFactory {
                             initializer {
                                 val app = checkNotNull(this[APPLICATION_KEY])
@@ -295,7 +303,8 @@ fun AppNavigation(
                                     smartReplyRepository = SmartReplyRepository(),
                                     preferencesRepository = UserPreferencesRepository(app),
                                     currentUserId = sessionUid,
-                                    networkObserver = networkObserver
+                                    networkObserver = networkObserver,
+                                    applicationContext = app
                                 )
                             }
                         }
@@ -312,7 +321,11 @@ fun AppNavigation(
                         onSelectBottomTab = { bottomTab = it },
                         onResetToAuth = {
                             activeSessionState = null
+                            sessionEpoch++
                             bottomTab = MainBottomTab.CHATS
+                            logoutClearJob = appIoScope.launch {
+                                runCatching { preferencesRepository.clearSessionForLogout() }
+                            }
                         },
                         onShowGlobalPopup = { message -> globalPopupMessage = message },
                         onAuthRejected = { reason -> globalAuthError = reason },
@@ -336,6 +349,8 @@ fun AppNavigation(
                         )
                     },
                     onDirectAuthSuccess = { directUserId, directUsername, directName, directDob, mode ->
+                        runCatching { logoutClearJob?.join() }
+                        logoutClearJob = null
                         preferencesRepository.savePreferredSignInIdentity(
                             displayName = directName,
                             username = directUsername,
@@ -344,11 +359,14 @@ fun AppNavigation(
                             returningIdentifier = if (mode == AuthFlowMode.RETURNING_LOGIN) directUsername else ""
                         )
                         preferencesRepository.saveActiveSession(directUserId, directUsername)
+                        sessionEpoch++
                         activeSessionState = directUserId to directUsername
                         globalAuthError = null
                         bottomTab = MainBottomTab.CHATS
                     },
                     onGoogleAuthSuccess = { accountInfo: GoogleSignInAccountInfo ->
+                        runCatching { logoutClearJob?.join() }
+                        logoutClearJob = null
                         val authResult = NomiChatRepository.loginGoogleAccount(
                             store = LocalAuthStore(appContext),
                             wsManager = NeonWebSocketManager.getInstance(appContext),
@@ -366,6 +384,7 @@ fun AppNavigation(
                                 email = authResult.email,
                                 emailVerified = authResult.emailVerified
                             )
+                            sessionEpoch++
                             activeSessionState = authResult.userId to authResult.username
                             globalAuthError = null
                         } else if (authResult is NomiChatRepository.UsernameAuthResult.Banned) {
@@ -373,6 +392,7 @@ fun AppNavigation(
                                 userId = authResult.userId,
                                 username = authResult.username
                             )
+                            sessionEpoch++
                             activeSessionState = authResult.userId to authResult.username
                         } else if (authResult is NomiChatRepository.UsernameAuthResult.Error) {
                             globalAuthError = authResult.message
@@ -506,6 +526,7 @@ private fun NomiChatMainShell(
     val totalUnreadCount by viewModel.totalUnreadCount.collectAsStateWithLifecycle()
     val usernameSearchState by viewModel.usernameSearchState.collectAsStateWithLifecycle()
     val networkStatus by viewModel.networkStatus.collectAsStateWithLifecycle()
+    val callSessionState by viewModel.callSessionState.collectAsStateWithLifecycle()
     val wsConnectionState by viewModel.wsConnectionState.collectAsStateWithLifecycle()
     val pendingOutboxCount by viewModel.pendingOutboxCount.collectAsStateWithLifecycle()
     val activeStories by viewModel.activeStoriesState.collectAsStateWithLifecycle()
@@ -658,10 +679,6 @@ private fun NomiChatMainShell(
                 PendingAuthCredentials.clear()
                 onAuthRejected("Your ID is banned")
                 onResetToAuth()
-                CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-                    runCatching { preferencesRepository.clearPendingSignInFlow() }
-                    runCatching { preferencesRepository.saveActiveSession("", "") }
-                }
                 signOutUser(
                     credentialManager = credentialManager,
                     scope = scope
@@ -674,10 +691,10 @@ private fun NomiChatMainShell(
     LaunchedEffect(authRejectionMessage) {
         val reason = authRejectionMessage
         if (!reason.isNullOrBlank()) {
+            viewModel.prepareImmediateLogout()
             onAuthRejected(reason)
             viewModel.clearAuthRejection()
             onResetToAuth()
-            preferencesRepository.saveActiveSession("", "")
             signOutUser(
                 credentialManager = credentialManager,
                 scope = scope
@@ -756,7 +773,8 @@ private fun NomiChatMainShell(
                         onSendImageUri = { uri -> viewModel.sendImageMessageFromUri(context, uri) },
                         onSendCameraBitmap = viewModel::sendImageMessageFromBitmap,
                         onSendFileUri = { uri -> viewModel.sendFileAttachmentMessage(context, uri) },
-                        onVoiceCallInitiated = viewModel::logVoiceCallAction,
+                        onVoiceCallInitiated = { viewModel.startVoiceCall(currentThread) },
+                        onVideoCallInitiated = { viewModel.startVideoCall(currentThread) },
                         onReportContact = viewModel::reportActiveContact,
                         onToggleBlockContact = { viewModel.toggleBlockChat(currentThread) },
                         onToggleArchiveContact = { viewModel.toggleArchiveChat(currentThread) },
@@ -866,10 +884,6 @@ private fun NomiChatMainShell(
                             viewModel.prepareImmediateLogout()
                             PendingAuthCredentials.clear()
                             onResetToAuth()
-                            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-                                runCatching { preferencesRepository.clearPendingSignInFlow() }
-                                runCatching { preferencesRepository.saveActiveSession("", "") }
-                            }
                             signOutUser(
                                 credentialManager = credentialManager,
                                 scope = scope
@@ -1008,6 +1022,11 @@ private fun NomiChatMainShell(
                 }
             }
         }
+
+        WebRtcCallScreenOverlay(
+            callCoordinator = viewModel.callCoordinator,
+            callState = callSessionState
+        )
 
         if (isStoryEditorOpen) {
             StoryEditorScreen(

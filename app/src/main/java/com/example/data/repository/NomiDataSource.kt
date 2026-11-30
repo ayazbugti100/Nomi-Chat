@@ -15,8 +15,10 @@ import com.example.data.model.ThemeMode
 import com.example.data.model.UserProfile
 import com.example.data.model.UserSetupOutcome
 import com.example.data.websocket.WsConnectionState
+import com.example.webrtc.CallSignalEvent
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
+import org.json.JSONObject
 
 interface NomiDataSource {
     val requiresInitialCloudSetup: Boolean
@@ -178,6 +180,14 @@ interface NomiDataSource {
     suspend fun onNetworkReconnected() {}
 
     suspend fun verifyActiveBackendConnection(): Boolean = true
+
+    fun observeIncomingCallSignals(userId: String): Flow<CallSignalEvent> = emptyFlow()
+
+    suspend fun sendCallSignal(
+        eventType: String,
+        userId: String,
+        payload: JSONObject
+    ): Boolean = true
 
     suspend fun markThreadRead(userId: String, contactId: String): Result<Unit>
 

@@ -1324,7 +1324,41 @@ private fun CallsOverviewList(
     threadStorySeen: (ChatThread) -> Boolean,
     onOpenChat: (String) -> Unit
 ) {
-    val callEntries = contacts.filter { it.threadType == "chat" }
+    val callEntries = contacts
+        .filter { it.threadType == "chat" && it.hasCallHistory }
+        .sortedByDescending { it.lastCallAtSec }
+    if (callEntries.isEmpty()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(32.dp)
+                .testTag("empty_calls_state"),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            Icon(
+                imageVector = Icons.Default.Call,
+                contentDescription = null,
+                tint = EmeraldMid.copy(alpha = 0.55f),
+                modifier = Modifier.size(56.dp)
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+            Text(
+                text = "No recent calls",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "Calls you make or receive will appear here.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center
+            )
+        }
+        return
+    }
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp),
@@ -1340,6 +1374,13 @@ private fun CallsOverviewList(
         }
         items(callEntries, key = { it.id }) { thread ->
             val isBanned = thread.isBanned
+            val isIncoming = thread.lastCallDirection == "incoming"
+            val callTimeLabel = thread.lastCallTimeLabel.ifBlank { thread.lastMessageTimeLabel }
+            val callSubtitle = when {
+                isBanned -> "Account banned"
+                callTimeLabel.isNotBlank() -> "${if (isIncoming) "Incoming" else "Outgoing"} call • $callTimeLabel"
+                else -> if (isIncoming) "Incoming call" else "Outgoing call"
+            }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1388,7 +1429,7 @@ private fun CallsOverviewList(
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Icon(
-                            imageVector = if (thread.unreadCount > 0L) {
+                            imageVector = if (isIncoming) {
                                 Icons.AutoMirrored.Filled.CallReceived
                             } else {
                                 Icons.AutoMirrored.Filled.CallMade
@@ -1398,7 +1439,7 @@ private fun CallsOverviewList(
                             modifier = Modifier.size(14.dp)
                         )
                         Text(
-                            text = if (isBanned) "Account banned" else "${thread.phone} • ${thread.lastMessageTimeLabel}",
+                            text = callSubtitle,
                             style = MaterialTheme.typography.bodyMedium,
                             color = if (isBanned) ErrorRed else MaterialTheme.colorScheme.onSurfaceVariant
                         )

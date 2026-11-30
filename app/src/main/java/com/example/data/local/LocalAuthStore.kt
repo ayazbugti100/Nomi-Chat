@@ -53,6 +53,25 @@ data class LocalAccountSettings(
     val appLockPinHash: String = ""
 )
 
+data class LocalMessageDispatchSnapshot(
+    val peerUid: String,
+    val peerUsername: String,
+    val sentMessage: ChatMessage,
+    val senderProfile: UserProfile
+)
+
+private fun JSONObject.optCleanString(key: String, fallback: String = ""): String {
+    if (isNull(key)) return fallback
+    val raw = optString(key, fallback)
+    return if (raw.equals("null", ignoreCase = true)) fallback else raw
+}
+
+private fun JSONObject.optNullableCleanString(key: String): String? {
+    if (isNull(key)) return null
+    val raw = optString(key, "")
+    return raw.takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+}
+
 class LocalAuthStore(context: Context) {
     companion object {
         private val sharedMutex = Mutex()
@@ -329,25 +348,240 @@ class LocalAuthStore(context: Context) {
         }
     }
 
+    private fun canonicalPeerKeyUnlocked(root: JSONObject, obj: JSONObject): String {
+        val threadType = obj.optString("threadType", "chat")
+        if (threadType != "chat") {
+            return "group:${obj.optString("id")}"
+        }
+        val rawHandle = NomiChatRepository.normalizeUsername(obj.optString("username", ""))
+        val rawPeerUid = obj.optString("peerUid", "").trim()
+        val resolvedAccKey = findAccountKeyByUsernameUnlocked(root, rawPeerUid)
+            ?: findAccountKeyByUsernameUnlocked(root, rawHandle)
+        if (!resolvedAccKey.isNullOrBlank()) {
+            val accObj = root.optJSONObject(resolvedAccKey)
+            val accHandle = NomiChatRepository.normalizeUsername(accObj?.optString("username", "") ?: resolvedAccKey)
+            return "acc:${accHandle.ifBlank { resolvedAccKey.lowercase() }}"
+        }
+        if (rawHandle.isNotBlank()) return "handle:${rawHandle.lowercase()}"
+        if (rawPeerUid.isNotBlank()) return "uid:${NomiChatRepository.normalizeUsername(rawPeerUid).ifBlank { rawPeerUid.lowercase() }}"
+        return "id:${obj.optString("id")}"
+    }
+
+    private fun consolidateDuplicateChatThreadsUnlocked(
+        root: JSONObject,
+        accountKey: String,
+        account: JSONObject
+    ): Boolean {
+        val contacts = account.optJSONArray("contacts") ?: return false
+        if (contacts.length() <= 1) return false
+
+        val deletedArr = account.optJSONArray("deletedIds") ?: JSONArray()
+        val deletedSet = HashSet<String>(deletedArr.length())
+        for (i in 0 until deletedArr.length()) {
+            deletedArr.optString(i).takeIf { it.isNotBlank() }?.let { deletedSet.add(it) }
+        }
+        val messagesObj = account.optJSONObject("messages") ?: JSONObject()
+
+        val grouped = LinkedHashMap<String, MutableList<JSONObject>>()
+        for (i in 0 until contacts.length()) {
+            val c = contacts.optJSONObject(i) ?: continue
+            val cid = c.optString("id", "")
+            if (cid.isBlank()) continue
+            val key = canonicalPeerKeyUnlocked(root, c)
+            grouped.getOrPut(key) { mutableListOf() }.add(c)
+        }
+
+        var consolidated = false
+        val dedupedContacts = JSONArray()
+
+        for ((_, group) in grouped) {
+            if (group.size == 1) {
+                dedupedContacts.put(group.first())
+                continue
+            }
+            consolidated = true
+
+            val primary = group.maxWithOrNull(
+                compareBy<JSONObject>(
+                    { !deletedSet.contains(it.optString("id", "")) },
+                    { (messagesObj.optJSONArray(it.optString("id", ""))?.length() ?: 0) > 0 },
+                    { it.optBoolean("pinned", false) },
+                    { it.optBoolean("customRenamed", false) },
+                    { it.optLong("updatedAtSec", 0L) }
+                )
+            ) ?: group.first()
+
+            val primaryId = primary.optString("id")
+            val mergedMessagesByKey = LinkedHashMap<String, JSONObject>()
+
+            var combinedUnread = 0L
+            var anyPinned = primary.optBoolean("pinned", false)
+            var anyLocked = primary.optBoolean("locked", false)
+            var anyBlocked = primary.optBoolean("blocked", false)
+            var allArchived = group.all { it.optBoolean("archived", false) }
+            var anyMuted = primary.optBoolean("muted", false)
+            var anyCustomRenamed = primary.optBoolean("customRenamed", false)
+            var bestPeerUid = primary.optString("peerUid", "")
+            var bestHandle = primary.optString("username", "")
+            var bestName = primary.optString("name", "")
+            var maxUpdatedSec = primary.optLong("updatedAtSec", 0L)
+            var hasCall = primary.optBoolean("hasCallHistory", false)
+            var latestCallSec = primary.optLong("lastCallAtSec", 0L)
+            var latestCallDir = primary.optString("lastCallDirection", "")
+            var latestCallTimeLabel = primary.optString("lastCallTimeLabel", "")
+
+            for (entry in group) {
+                val cid = entry.optString("id")
+                combinedUnread += entry.optLong("unreadCount", 0L)
+                anyPinned = anyPinned || entry.optBoolean("pinned", false)
+                anyLocked = anyLocked || entry.optBoolean("locked", false)
+                anyBlocked = anyBlocked || entry.optBoolean("blocked", false)
+                anyMuted = anyMuted || entry.optBoolean("muted", false)
+                if (entry.optBoolean("customRenamed", false) && !anyCustomRenamed) {
+                    anyCustomRenamed = true
+                    bestName = entry.optString("name", bestName)
+                }
+                if (bestPeerUid.isBlank()) bestPeerUid = entry.optString("peerUid", "")
+                if (bestHandle.isBlank()) bestHandle = entry.optString("username", "")
+                if (bestName.isBlank()) bestName = entry.optString("name", "")
+                val uSec = entry.optLong("updatedAtSec", 0L)
+                if (uSec > maxUpdatedSec) maxUpdatedSec = uSec
+                if (entry.optBoolean("hasCallHistory", false)) {
+                    hasCall = true
+                    val cSec = entry.optLong("lastCallAtSec", 0L)
+                    if (cSec >= latestCallSec) {
+                        latestCallSec = cSec
+                        latestCallDir = entry.optString("lastCallDirection", latestCallDir)
+                        latestCallTimeLabel = entry.optString("lastCallTimeLabel", latestCallTimeLabel)
+                    }
+                }
+
+                val arr = messagesObj.optJSONArray(cid)
+                if (arr != null) {
+                    for (mIdx in 0 until arr.length()) {
+                        val m = arr.optJSONObject(mIdx) ?: continue
+                        val sMsgId = m.optString("senderMessageId", "")
+                        val mId = m.optString("id", "")
+                        val dedupeId = when {
+                            sMsgId.isNotBlank() -> "s:$sMsgId"
+                            mId.isNotBlank() -> "id:$mId"
+                            else -> "raw:${m.optString("sender")}_${m.optLong("createdAtSec", 0L)}_${m.optString("text")}"
+                        }
+                        if (!mergedMessagesByKey.containsKey(dedupeId)) {
+                            val clone = JSONObject(m.toString()).apply {
+                                put("contactId", primaryId)
+                            }
+                            mergedMessagesByKey[dedupeId] = clone
+                        }
+                    }
+                }
+                if (cid != primaryId) {
+                    messagesObj.remove(cid)
+                }
+            }
+
+            val sortedMessages = mergedMessagesByKey.values.sortedBy { it.optLong("createdAtSec", 0L) }
+            val newMsgArr = JSONArray()
+            for (m in sortedMessages) {
+                newMsgArr.put(m)
+                if (m.optString("messageType") == "call") {
+                    hasCall = true
+                    val mSec = m.optLong("createdAtSec", 0L)
+                    if (mSec >= latestCallSec) {
+                        latestCallSec = mSec
+                        latestCallDir = if (m.optString("sender") == "me") "outgoing" else "incoming"
+                        latestCallTimeLabel = m.optString("timeLabel", latestCallTimeLabel)
+                    }
+                }
+            }
+            messagesObj.put(primaryId, newMsgArr)
+
+            primary.put("unreadCount", combinedUnread)
+            primary.put("pinned", anyPinned)
+            primary.put("locked", anyLocked)
+            primary.put("blocked", anyBlocked)
+            primary.put("archived", allArchived)
+            primary.put("muted", anyMuted)
+            primary.put("customRenamed", anyCustomRenamed)
+            if (bestName.isNotBlank()) primary.put("name", bestName)
+            if (bestHandle.isNotBlank()) primary.put("username", bestHandle)
+            if (bestPeerUid.isNotBlank()) primary.put("peerUid", bestPeerUid)
+            primary.put("hasCallHistory", hasCall)
+            primary.put("lastCallDirection", latestCallDir)
+            primary.put("lastCallTimeLabel", latestCallTimeLabel)
+            primary.put("lastCallAtSec", latestCallSec)
+
+            val lastMsg = sortedMessages.lastOrNull()
+            if (lastMsg != null) {
+                primary.put("lastMessageText", lastMsg.optString("text", "").take(1000))
+                primary.put("lastMessageFromMe", lastMsg.optString("sender") == "me")
+                primary.put("lastMessageTimeLabel", lastMsg.optString("timeLabel", ""))
+                primary.put("lastMessageReceiptStatus", lastMsg.optString("receiptStatus", MessageReceiptStatus.SENT.key))
+                primary.put("lastMessageId", lastMsg.optString("id", ""))
+                val lastSec = lastMsg.optLong("createdAtSec", 0L)
+                if (lastSec > maxUpdatedSec) maxUpdatedSec = lastSec
+            }
+            primary.put("updatedAtSec", maxUpdatedSec)
+
+            // Ensure primaryId is not stuck in deletedIds
+            val keptDeleted = JSONArray()
+            for (i in 0 until deletedArr.length()) {
+                val dId = deletedArr.optString(i)
+                if (dId.isNotBlank() && dId != primaryId) keptDeleted.put(dId)
+            }
+            account.put("deletedIds", keptDeleted)
+
+            dedupedContacts.put(primary)
+        }
+
+        if (consolidated) {
+            account.put("contacts", dedupedContacts)
+            account.put("messages", messagesObj)
+            root.put(accountKey, account)
+        }
+        return consolidated
+    }
+
     fun observeContacts(username: String): Flow<List<ChatThread>> = changeTick.map {
         withContext(Dispatchers.IO) {
             mutex.withLock {
                 val root = readRootUnlocked()
                 val accountKey = findAccountKeyByUsernameUnlocked(root, username) ?: return@withLock emptyList()
                 val account = root.optJSONObject(accountKey) ?: return@withLock emptyList()
+                if (consolidateDuplicateChatThreadsUnlocked(root, accountKey, account)) {
+                    writeRootUnlocked(root)
+                }
                 val deletedArr = account.optJSONArray("deletedIds") ?: JSONArray()
                 val deletedSet = HashSet<String>(deletedArr.length())
                 for (i in 0 until deletedArr.length()) {
                     deletedArr.optString(i).takeIf { it.isNotBlank() }?.let { deletedSet.add(it) }
                 }
                 val viewerHandle = account.optString("username", username)
+                val messagesObj = account.optJSONObject("messages")
                 val arr = account.optJSONArray("contacts") ?: return@withLock emptyList()
                 val list = mutableListOf<ChatThread>()
                 for (i in 0 until arr.length()) {
                     val obj = arr.optJSONObject(i) ?: continue
                     val id = obj.optString("id", "")
                     if (id.isNotBlank() && !deletedSet.contains(id)) {
-                        val thread = jsonToChatThread(obj)
+                        var thread = jsonToChatThread(obj)
+                        if (!thread.hasCallHistory) {
+                            val msgArr = messagesObj?.optJSONArray(id)
+                            if (msgArr != null) {
+                                for (mIdx in msgArr.length() - 1 downTo 0) {
+                                    val mObj = msgArr.optJSONObject(mIdx) ?: continue
+                                    if (mObj.optString("messageType") == "call") {
+                                        thread = thread.copy(
+                                            hasCallHistory = true,
+                                            lastCallDirection = if (mObj.optString("sender") == "me") "outgoing" else "incoming",
+                                            lastCallTimeLabel = mObj.optString("timeLabel", ""),
+                                            lastCallAtSec = mObj.optLong("createdAtSec", 0L)
+                                        )
+                                        break
+                                    }
+                                }
+                            }
+                        }
                         val peerKey = thread.peerUid.ifBlank { thread.username }
                         val peerAccount = findAccountKeyByUsernameUnlocked(root, peerKey)?.let { root.optJSONObject(it) }
                         val realOnline = if (thread.threadType == "chat" && peerAccount != null) {
@@ -747,10 +981,14 @@ class LocalAuthStore(context: Context) {
                 val accKey = findAccountKeyByUsernameUnlocked(root, usernameKey) ?: return@withLock null
                 val acc = root.optJSONObject(accKey) ?: return@withLock null
                 val contacts = acc.optJSONArray("contacts") ?: return@withLock null
+                val storyNormAuthor = NomiChatRepository.normalizeUsername(story.authorUsername)
                 for (i in 0 until contacts.length()) {
                     val c = contacts.optJSONObject(i) ?: continue
-                    if ((story.userId.isNotBlank() && c.optString("peerUid") == story.userId) ||
-                        (story.authorUsername.isNotBlank() && c.optString("username").equals(story.authorUsername, ignoreCase = true))
+                    if (c.optString("threadType", "chat") != "chat") continue
+                    val cNormUser = NomiChatRepository.normalizeUsername(c.optString("username", ""))
+                    val cPeerUid = c.optString("peerUid", "")
+                    if ((story.userId.isNotBlank() && cPeerUid == story.userId) ||
+                        (storyNormAuthor.isNotBlank() && (cNormUser == storyNormAuthor || NomiChatRepository.normalizeUsername(cPeerUid) == storyNormAuthor))
                     ) {
                         return@withLock c.optString("id")
                     }
@@ -1195,7 +1433,7 @@ class LocalAuthStore(context: Context) {
                     }
                     val foundKey = findAccountKeyByUsernameUnlocked(root, cleanHandle)
                         ?: throw IllegalStateException("Account Not Found")
-                    if (foundKey == usernameKey) {
+                    if (foundKey == accountKey) {
                         throw IllegalStateException("You cannot add your own username.")
                     }
                     val candidateObj = root.optJSONObject(foundKey)
@@ -1239,10 +1477,20 @@ class LocalAuthStore(context: Context) {
                 val existingContacts = account.optJSONArray("contacts") ?: JSONArray()
                 for (i in 0 until existingContacts.length()) {
                     val existingObj = existingContacts.optJSONObject(i) ?: continue
-                    if (existingObj.optString("username") == cleanHandle && validType == "chat") {
+                    val eType = existingObj.optString("threadType", "chat")
+                    val eNorm = NomiChatRepository.normalizeUsername(existingObj.optString("username", ""))
+                    val ePeerUid = existingObj.optString("peerUid", "")
+                    val ePeerNorm = NomiChatRepository.normalizeUsername(ePeerUid)
+                    val matchesPeer = validType == "chat" && eType == "chat" && (
+                        (eNorm.isNotBlank() && eNorm.equals(cleanHandle, ignoreCase = true)) ||
+                            (resolvedPeerUid.isNotBlank() && (ePeerUid == resolvedPeerUid || ePeerNorm.equals(cleanHandle, ignoreCase = true)))
+                        )
+                    if (matchesPeer) {
+                        val existingId = existingObj.optString("id")
                         if (!existingObj.optBoolean("customRenamed", false)) {
                             existingObj.put("name", finalName)
                         }
+                        existingObj.put("username", cleanHandle)
                         existingObj.put("bio", peerBio)
                         if (peerPhotoData != null) {
                             existingObj.put("photoData", peerPhotoData)
@@ -1259,9 +1507,35 @@ class LocalAuthStore(context: Context) {
                         existingObj.put("online", peerOnline)
                         existingObj.put("accountStatus", peerAccountStatus)
                         existingObj.put("updatedAtSec", nowSec)
-                        root.put(usernameKey, account)
+                        val delArr = account.optJSONArray("deletedIds")
+                        if (delArr != null) {
+                            val keptDel = JSONArray()
+                            for (dIdx in 0 until delArr.length()) {
+                                val d = delArr.optString(dIdx)
+                                if (d.isNotBlank() && d != existingId) keptDel.put(d)
+                            }
+                            account.put("deletedIds", keptDel)
+                        }
+                        consolidateDuplicateChatThreadsUnlocked(root, accountKey, account)
+                        val updatedContactsArr = account.optJSONArray("contacts")
+                        var survivingId = existingId
+                        if (updatedContactsArr != null) {
+                            for (cIdx in 0 until updatedContactsArr.length()) {
+                                val cObj = updatedContactsArr.optJSONObject(cIdx) ?: continue
+                                if (cObj.optString("threadType", "chat") != "chat") continue
+                                val cNorm = NomiChatRepository.normalizeUsername(cObj.optString("username", ""))
+                                val cPeer = cObj.optString("peerUid", "")
+                                if ((cNorm.isNotBlank() && cNorm.equals(cleanHandle, ignoreCase = true)) ||
+                                    (resolvedPeerUid.isNotBlank() && cPeer == resolvedPeerUid)
+                                ) {
+                                    survivingId = cObj.optString("id").ifBlank { existingId }
+                                    break
+                                }
+                            }
+                        }
+                        root.put(accountKey, account)
                         writeRootUnlocked(root)
-                        return@withLock existingObj.optString("id")
+                        return@withLock survivingId
                     }
                 }
 
@@ -1283,6 +1557,10 @@ class LocalAuthStore(context: Context) {
                         put("lastMessageText", "")
                         put("lastMessageFromMe", false)
                         put("lastMessageTimeLabel", "")
+                        put("hasCallHistory", false)
+                        put("lastCallDirection", "")
+                        put("lastCallTimeLabel", "")
+                        put("lastCallAtSec", 0L)
                         put("pinned", false)
                         put("locked", false)
                         put("blocked", false)
@@ -1302,7 +1580,9 @@ class LocalAuthStore(context: Context) {
                 account.put("contacts", updatedContacts)
 
                 val messagesObj = account.optJSONObject("messages") ?: JSONObject()
-                messagesObj.put(contactId, JSONArray())
+                if (!messagesObj.has(contactId)) {
+                    messagesObj.put(contactId, JSONArray())
+                }
                 account.put("messages", messagesObj)
 
                 root.put(accountKey, account)
@@ -1350,7 +1630,35 @@ class LocalAuthStore(context: Context) {
         replyToText: String? = null,
         replyToSender: String? = null,
         replyToMessageId: String? = null
-    ): Result<Unit> = withContext(Dispatchers.IO) {
+    ): Result<Unit> = sendMessageWithDispatchSnapshot(
+        usernameKey = usernameKey,
+        contactId = contactId,
+        sender = sender,
+        text = text,
+        aiGenerated = aiGenerated,
+        incrementUnreadIfThem = incrementUnreadIfThem,
+        messageType = messageType,
+        mediaData = mediaData,
+        durationSec = durationSec,
+        replyToText = replyToText,
+        replyToSender = replyToSender,
+        replyToMessageId = replyToMessageId
+    ).map { }
+
+    suspend fun sendMessageWithDispatchSnapshot(
+        usernameKey: String,
+        contactId: String,
+        sender: String,
+        text: String,
+        aiGenerated: Boolean,
+        incrementUnreadIfThem: Boolean = true,
+        messageType: String = "text",
+        mediaData: String? = null,
+        durationSec: Long = 0L,
+        replyToText: String? = null,
+        replyToSender: String? = null,
+        replyToMessageId: String? = null
+    ): Result<LocalMessageDispatchSnapshot> = withContext(Dispatchers.IO) {
         runCatching {
             mutex.withLock {
                 val root = readRootUnlocked()
@@ -1400,6 +1708,12 @@ class LocalAuthStore(context: Context) {
                         obj.put("unreadCount", nextUnread)
                         obj.put("typing", false)
                         obj.put("updatedAtSec", nowSec)
+                        if (cleanType == "call") {
+                            obj.put("hasCallHistory", true)
+                            obj.put("lastCallDirection", if (validSender == "me") "outgoing" else "incoming")
+                            obj.put("lastCallTimeLabel", timeLabel)
+                            obj.put("lastCallAtSec", nowSec)
+                        }
                         targetPeerHandle = obj.optString("username", "")
                         targetPeerUid = obj.optString("peerUid", "")
                         targetThreadType = obj.optString("threadType", "chat")
@@ -1461,6 +1775,7 @@ class LocalAuthStore(context: Context) {
                                 account.optString("bannerData").takeIf { it.isNotBlank() }
                             } else null
                             val deliveredToPeer = deliverToLocalPeerUnlocked(
+                                root = root,
                                 peerKey = peerKey,
                                 peerAccount = peerAccount,
                                 senderHandle = account.optString("username", usernameKey),
@@ -1469,7 +1784,7 @@ class LocalAuthStore(context: Context) {
                                 senderPhotoData = senderPhoto,
                                 senderBannerData = senderBanner,
                                 visibleToPeer = visibleToPeer,
-                                senderKey = usernameKey,
+                                senderKey = accountKey,
                                 text = cleanText,
                                 messageType = cleanType,
                                 mediaData = cleanMedia,
@@ -1495,11 +1810,18 @@ class LocalAuthStore(context: Context) {
                 }
 
                 writeRootUnlocked(root)
+                LocalMessageDispatchSnapshot(
+                    peerUid = targetPeerUid,
+                    peerUsername = targetPeerHandle,
+                    sentMessage = jsonToChatMessage(senderMsgJson),
+                    senderProfile = jsonToUserProfile(account)
+                )
             }
         }
     }
 
     private fun deliverToLocalPeerUnlocked(
+        root: JSONObject,
         peerKey: String,
         peerAccount: JSONObject,
         senderHandle: String,
@@ -1521,21 +1843,44 @@ class LocalAuthStore(context: Context) {
         senderMessageId: String? = null,
         senderContactId: String? = null
     ): Boolean {
+        consolidateDuplicateChatThreadsUnlocked(root, peerKey, peerAccount)
         val peerContacts = peerAccount.optJSONArray("contacts") ?: JSONArray()
         var peerContactObj: JSONObject? = null
         var peerContactId = ""
 
-        val normSenderHandle = NomiChatRepository.normalizeUsername(senderHandle)
+        val resolvedSenderKey = findAccountKeyByUsernameUnlocked(root, senderHandle)
+            ?: findAccountKeyByUsernameUnlocked(root, senderKey)
+        val resolvedSenderAcc = resolvedSenderKey?.let { root.optJSONObject(it) }
+        val normSenderHandle = NomiChatRepository.normalizeUsername(
+            resolvedSenderAcc?.optString("username", "").orEmpty().ifBlank { senderHandle }
+        )
+        val normSenderKey = NomiChatRepository.normalizeUsername(senderKey)
+        val resolvedSenderUid = resolvedSenderAcc?.optString("userId", "").orEmpty()
+
+        val senderAliases = buildSet {
+            if (normSenderHandle.isNotBlank()) add(normSenderHandle.lowercase())
+            if (normSenderKey.isNotBlank()) add(normSenderKey.lowercase())
+            if (senderHandle.isNotBlank()) add(senderHandle.trim().removePrefix("@").lowercase())
+            if (senderKey.isNotBlank()) add(senderKey.trim().lowercase())
+            if (!resolvedSenderKey.isNullOrBlank()) add(resolvedSenderKey.trim().lowercase())
+            if (resolvedSenderUid.isNotBlank()) add(resolvedSenderUid.trim().lowercase())
+        }
+
         for (i in 0 until peerContacts.length()) {
             val obj = peerContacts.optJSONObject(i) ?: continue
+            if (obj.optString("threadType", "chat") != "chat") continue
             val cUser = obj.optString("username", "")
             val cNorm = NomiChatRepository.normalizeUsername(cUser)
             val cPeerUid = obj.optString("peerUid", "")
-            if ((normSenderHandle.isNotBlank() && cNorm.isNotBlank() && cNorm.equals(normSenderHandle, ignoreCase = true)) ||
-                (senderKey.isNotBlank() && cPeerUid.isNotBlank() && cPeerUid == senderKey) ||
-                (senderHandle.isNotBlank() && cUser.equals(senderHandle, ignoreCase = true)) ||
-                (senderHandle.isNotBlank() && cUser.equals(senderHandle.removePrefix("@"), ignoreCase = true))
-            ) {
+            val cPeerNorm = NomiChatRepository.normalizeUsername(cPeerUid)
+            val contactIdentifiers = listOf(
+                cNorm.lowercase(),
+                cUser.trim().removePrefix("@").lowercase(),
+                cPeerUid.trim().lowercase(),
+                cPeerNorm.lowercase()
+            ).filter { it.isNotBlank() }
+
+            if (contactIdentifiers.any { it in senderAliases }) {
                 peerContactObj = obj
                 peerContactId = obj.optString("id")
                 break
@@ -1553,14 +1898,18 @@ class LocalAuthStore(context: Context) {
             0L
         }
 
+        val canonicalUsername = normSenderHandle.ifBlank { senderHandle.trim().removePrefix("@") }
+        val canonicalPeerUid = resolvedSenderKey ?: senderKey.ifBlank { canonicalUsername }
+        val isCallMsg = messageType == "call"
+
         if (peerContactObj == null) {
             peerContactId = "c_${UUID.randomUUID().toString().take(8)}"
             val newContact = JSONObject().apply {
                 put("id", peerContactId)
                 put("userId", peerKey)
                 put("name", senderDisplayName)
-                put("username", senderHandle)
-                put("phone", "@$senderHandle")
+                put("username", canonicalUsername)
+                put("phone", "@$canonicalUsername")
                 put("threadType", "chat")
                 put("bio", senderBio)
                 if (senderPhotoData != null) put("photoData", senderPhotoData) else put("photoData", JSONObject.NULL)
@@ -1571,6 +1920,10 @@ class LocalAuthStore(context: Context) {
                 put("lastMessageText", text.take(1000))
                 put("lastMessageFromMe", false)
                 put("lastMessageTimeLabel", timeLabel)
+                put("hasCallHistory", isCallMsg)
+                put("lastCallDirection", if (isCallMsg) "incoming" else "")
+                put("lastCallTimeLabel", if (isCallMsg) timeLabel else "")
+                put("lastCallAtSec", if (isCallMsg) nowSec else 0L)
                 put("pinned", false)
                 put("locked", false)
                 put("blocked", false)
@@ -1578,7 +1931,7 @@ class LocalAuthStore(context: Context) {
                 put("muted", false)
                 put("disappearingSeconds", 0L)
                 put("chatTheme", "classic")
-                put("peerUid", senderKey)
+                put("peerUid", canonicalPeerUid)
                 put("isRegisteredPeer", true)
                 put("accountStatus", "active")
                 put("reportCount", 0L)
@@ -1597,6 +1950,12 @@ class LocalAuthStore(context: Context) {
             if (!peerContactObj.optBoolean("customRenamed", false)) {
                 peerContactObj.put("name", senderDisplayName)
             }
+            if (canonicalUsername.isNotBlank()) {
+                peerContactObj.put("username", canonicalUsername)
+            }
+            if (canonicalPeerUid.isNotBlank() && peerContactObj.optString("peerUid", "").isBlank()) {
+                peerContactObj.put("peerUid", canonicalPeerUid)
+            }
             peerContactObj.put("bio", senderBio)
             if (!visibleToPeer) {
                 peerContactObj.put("photoData", JSONObject.NULL)
@@ -1612,6 +1971,12 @@ class LocalAuthStore(context: Context) {
             peerContactObj.put("lastMessageText", text.take(1000))
             peerContactObj.put("lastMessageFromMe", false)
             peerContactObj.put("lastMessageTimeLabel", timeLabel)
+            if (isCallMsg) {
+                peerContactObj.put("hasCallHistory", true)
+                peerContactObj.put("lastCallDirection", "incoming")
+                peerContactObj.put("lastCallTimeLabel", timeLabel)
+                peerContactObj.put("lastCallAtSec", nowSec)
+            }
             peerContactObj.put("unreadCount", prevUnread + 1L)
             peerContactObj.put("typing", false)
             peerContactObj.put("updatedAtSec", nowSec)
@@ -1630,6 +1995,16 @@ class LocalAuthStore(context: Context) {
 
         val peerMessagesObj = peerAccount.optJSONObject("messages") ?: JSONObject()
         val peerMsgArr = peerMessagesObj.optJSONArray(peerContactId) ?: JSONArray()
+        if (!senderMessageId.isNullOrBlank()) {
+            for (i in 0 until peerMsgArr.length()) {
+                val existingMsg = peerMsgArr.optJSONObject(i) ?: continue
+                if (existingMsg.optString("senderMessageId") == senderMessageId ||
+                    existingMsg.optString("id") == senderMessageId
+                ) {
+                    return true
+                }
+            }
+        }
         peerMsgArr.put(
             JSONObject().apply {
                 put("id", "m_${UUID.randomUUID().toString().take(8)}")
@@ -1899,6 +2274,10 @@ class LocalAuthStore(context: Context) {
                         obj.put("lastMessageTimeLabel", "")
                         obj.put("lastMessageReceiptStatus", MessageReceiptStatus.SENT.key)
                         obj.put("lastMessageId", "")
+                        obj.put("hasCallHistory", false)
+                        obj.put("lastCallDirection", "")
+                        obj.put("lastCallTimeLabel", "")
+                        obj.put("lastCallAtSec", 0L)
                         obj.put("unreadCount", 0L)
                         obj.put("updatedAtSec", System.currentTimeMillis() / 1000L)
                         break
@@ -2228,6 +2607,10 @@ class LocalAuthStore(context: Context) {
             reportedBy = reporters,
             lastMessageReceiptStatus = obj.optString("lastMessageReceiptStatus", MessageReceiptStatus.SENT.key),
             lastMessageId = obj.optString("lastMessageId", ""),
+            hasCallHistory = obj.optBoolean("hasCallHistory", false),
+            lastCallDirection = obj.optString("lastCallDirection", ""),
+            lastCallTimeLabel = obj.optString("lastCallTimeLabel", ""),
+            lastCallAtSec = obj.optLong("lastCallAtSec", 0L),
             createdAt = CloudTimestamp(obj.optLong("createdAtSec", 0L), 0),
             updatedAt = CloudTimestamp(obj.optLong("updatedAtSec", 0L), 0)
         )
@@ -2425,6 +2808,7 @@ class LocalAuthStore(context: Context) {
                 existingMessagesObj.put(contactId, newMsgArr)
             }
             account.put("messages", existingMessagesObj)
+            consolidateDuplicateChatThreadsUnlocked(root, key, account)
 
             root.put(key, account)
             writeRootUnlocked(root)
@@ -2465,6 +2849,10 @@ class LocalAuthStore(context: Context) {
             put("reportedBy", repArr)
             put("lastMessageReceiptStatus", thread.lastMessageReceiptStatus)
             put("lastMessageId", thread.lastMessageId)
+            put("hasCallHistory", thread.hasCallHistory)
+            put("lastCallDirection", thread.lastCallDirection)
+            put("lastCallTimeLabel", thread.lastCallTimeLabel)
+            put("lastCallAtSec", thread.lastCallAtSec)
             put("createdAtSec", thread.createdAt?.seconds ?: (System.currentTimeMillis() / 1000L))
             put("updatedAtSec", thread.updatedAt?.seconds ?: (System.currentTimeMillis() / 1000L))
         }
@@ -2879,34 +3267,42 @@ class LocalAuthStore(context: Context) {
         }
     }
 
-    suspend fun applyIncomingRemoteMessage(payload: JSONObject) = withContext(Dispatchers.IO) {
-        val recipientKey = payload.optString("recipientUserId")
-            .ifBlank { payload.optString("recipientUsername") }
-            .ifBlank { payload.optString("to") }
-            .ifBlank { payload.optString("target") }
-            .ifBlank { payload.optString("recipient") }
-        val senderKey = payload.optString("senderUserId")
-            .ifBlank { payload.optString("senderUsername") }
-            .ifBlank { payload.optString("from") }
-            .ifBlank { payload.optString("sender") }
-        val senderHandle = payload.optString("senderUsername")
-            .ifBlank { payload.optString("from") }
-            .ifBlank { payload.optString("sender") }
+    suspend fun applyIncomingRemoteMessage(
+        payload: JSONObject,
+        fallbackRecipientUserId: String = ""
+    ) = withContext(Dispatchers.IO) {
+        val candidateRecipients = listOf(
+            payload.optCleanString("recipientUserId"),
+            payload.optCleanString("recipientUsername"),
+            payload.optCleanString("to"),
+            payload.optCleanString("target"),
+            payload.optCleanString("recipient"),
+            fallbackRecipientUserId.trim()
+        ).filter { it.isNotBlank() }.distinct()
+        val senderKey = payload.optCleanString("senderUserId")
+            .ifBlank { payload.optCleanString("senderUsername") }
+            .ifBlank { payload.optCleanString("from") }
+            .ifBlank { payload.optCleanString("sender") }
+        val senderHandle = payload.optCleanString("senderUsername")
+            .ifBlank { payload.optCleanString("from") }
+            .ifBlank { payload.optCleanString("sender") }
             .ifBlank { senderKey }
-        val senderName = payload.optString("senderDisplayName", senderHandle).ifBlank { senderHandle }
-        val text = payload.optString("text", "")
-        val messageType = payload.optString("messageType", "text")
-        val mediaData = if (payload.isNull("mediaData")) null else payload.optString("mediaData").takeIf { it.isNotBlank() }
+        val senderName = payload.optCleanString("senderDisplayName", senderHandle).ifBlank { senderHandle }
+        val text = payload.optCleanString("text", "")
+        val messageType = payload.optCleanString("messageType", "text").ifBlank { "text" }
+        val mediaData = payload.optNullableCleanString("mediaData")
         val durationSec = payload.optLong("durationSec", 0L)
-        val timeLabel = payload.optString("timeLabel", currentFormattedTime()).ifBlank { currentFormattedTime() }
+        val timeLabel = payload.optCleanString("timeLabel", currentFormattedTime()).ifBlank { currentFormattedTime() }
         val nowSec = payload.optLong("createdAtSec", System.currentTimeMillis() / 1000L)
-        val senderMsgId = payload.optString("senderMessageId", payload.optString("messageId", ""))
-        val senderContactId = payload.optString("senderContactId", payload.optString("contactId", ""))
-        if (recipientKey.isBlank() || senderHandle.isBlank() || (text.isBlank() && mediaData.isNullOrBlank())) return@withContext
+        val senderMsgId = payload.optCleanString("senderMessageId").ifBlank { payload.optCleanString("messageId") }
+        val senderContactId = payload.optCleanString("senderContactId").ifBlank { payload.optCleanString("contactId") }
+        if (candidateRecipients.isEmpty() || senderHandle.isBlank() || (text.isBlank() && mediaData.isNullOrBlank())) return@withContext
 
         mutex.withLock {
             val root = readRootUnlocked()
-            val resolvedKey = findAccountKeyByUsernameUnlocked(root, recipientKey) ?: return@withLock
+            val resolvedKey = candidateRecipients.firstNotNullOfOrNull {
+                findAccountKeyByUsernameUnlocked(root, it)
+            } ?: return@withLock
             val recipientAcc = root.optJSONObject(resolvedKey) ?: return@withLock
             val existingMsgs = recipientAcc.optJSONObject("messages")
             if (senderMsgId.isNotBlank() && existingMsgs != null) {
@@ -2921,13 +3317,14 @@ class LocalAuthStore(context: Context) {
                 }
             }
             deliverToLocalPeerUnlocked(
+                root = root,
                 peerKey = resolvedKey,
                 peerAccount = recipientAcc,
                 senderHandle = senderHandle,
                 senderDisplayName = senderName,
-                senderBio = payload.optString("senderBio", ""),
-                senderPhotoData = if (payload.isNull("senderPhotoData")) null else payload.optString("senderPhotoData").takeIf { it.isNotBlank() },
-                senderBannerData = if (payload.isNull("senderBannerData")) null else payload.optString("senderBannerData").takeIf { it.isNotBlank() },
+                senderBio = payload.optCleanString("senderBio", ""),
+                senderPhotoData = payload.optNullableCleanString("senderPhotoData"),
+                senderBannerData = payload.optNullableCleanString("senderBannerData"),
                 visibleToPeer = true,
                 senderKey = senderKey.ifBlank { senderHandle },
                 text = text,
@@ -2936,26 +3333,36 @@ class LocalAuthStore(context: Context) {
                 durationSec = durationSec,
                 timeLabel = timeLabel,
                 nowSec = nowSec,
-                replyToText = if (payload.isNull("replyToText")) null else payload.optString("replyToText").takeIf { it.isNotBlank() },
-                replyToSender = if (payload.isNull("replyToSender")) null else payload.optString("replyToSender").takeIf { it.isNotBlank() },
-                replyToMessageId = if (payload.isNull("replyToMessageId")) null else payload.optString("replyToMessageId").takeIf { it.isNotBlank() },
-                senderMessageId = senderMsgId,
-                senderContactId = senderContactId
+                replyToText = payload.optNullableCleanString("replyToText"),
+                replyToSender = payload.optNullableCleanString("replyToSender"),
+                replyToMessageId = payload.optNullableCleanString("replyToMessageId"),
+                senderMessageId = senderMsgId.takeIf { it.isNotBlank() },
+                senderContactId = senderContactId.takeIf { it.isNotBlank() }
             )
+            consolidateDuplicateChatThreadsUnlocked(root, resolvedKey, recipientAcc)
             root.put(resolvedKey, recipientAcc)
             writeRootUnlocked(root)
         }
     }
 
     suspend fun applyRemoteReceiptUpdate(payload: JSONObject) = withContext(Dispatchers.IO) {
-        val ownerKey = payload.optString("userId", "")
-        val contactId = payload.optString("contactId", "")
-        val msgId = payload.optString("messageId", "")
-        val status = payload.optString("receiptStatus", MessageReceiptStatus.DELIVERED.key)
-        if (ownerKey.isBlank() || contactId.isBlank()) return@withContext
+        val ownerCandidates = listOf(
+            payload.optCleanString("userId"),
+            payload.optCleanString("recipientUserId"),
+            payload.optCleanString("recipientUsername"),
+            payload.optCleanString("to"),
+            payload.optCleanString("target")
+        ).filter { it.isNotBlank() }.distinct()
+        val contactId = payload.optCleanString("contactId")
+        val msgId = payload.optCleanString("messageId")
+        val status = payload.optCleanString("receiptStatus", MessageReceiptStatus.DELIVERED.key)
+            .ifBlank { MessageReceiptStatus.DELIVERED.key }
+        if (ownerCandidates.isEmpty() || contactId.isBlank()) return@withContext
         mutex.withLock {
             val root = readRootUnlocked()
-            val resolvedKey = findAccountKeyByUsernameUnlocked(root, ownerKey) ?: return@withLock
+            val resolvedKey = ownerCandidates.firstNotNullOfOrNull {
+                findAccountKeyByUsernameUnlocked(root, it)
+            } ?: return@withLock
             val acc = root.optJSONObject(resolvedKey) ?: return@withLock
             var changed = false
             val msgs = acc.optJSONObject("messages")?.optJSONArray(contactId)
@@ -2986,29 +3393,29 @@ class LocalAuthStore(context: Context) {
     }
 
     suspend fun applyRemoteProfileUpdate(payload: JSONObject) = withContext(Dispatchers.IO) {
-        val targetId = payload.optString("userId").ifBlank { payload.optString("username") }
+        val targetId = payload.optCleanString("userId").ifBlank { payload.optCleanString("username") }
         if (targetId.isBlank()) return@withContext
         mutex.withLock {
             val root = readRootUnlocked()
             val resolvedKey = findAccountKeyByUsernameUnlocked(root, targetId)
             if (resolvedKey != null) {
                 val acc = root.optJSONObject(resolvedKey) ?: return@withLock
-                if (payload.has("displayName")) acc.put("displayName", payload.optString("displayName"))
-                if (payload.has("username")) acc.put("username", payload.optString("username"))
-                if (payload.has("bio")) acc.put("bio", payload.optString("bio"))
-                if (payload.has("dob")) acc.put("dob", payload.optString("dob"))
+                if (payload.has("displayName")) acc.put("displayName", payload.optCleanString("displayName"))
+                if (payload.has("username")) acc.put("username", payload.optCleanString("username"))
+                if (payload.has("bio")) acc.put("bio", payload.optCleanString("bio"))
+                if (payload.has("dob")) acc.put("dob", payload.optCleanString("dob"))
                 if (payload.has("photoData")) acc.put("photoData", payload.opt("photoData"))
                 if (payload.has("bannerData")) acc.put("bannerData", payload.opt("bannerData"))
-                if (payload.has("profileVisibility")) acc.put("profileVisibility", payload.optString("profileVisibility"))
+                if (payload.has("profileVisibility")) acc.put("profileVisibility", payload.optCleanString("profileVisibility"))
                 if (payload.has("showOnlineStatus")) acc.put("showOnlineStatus", payload.optBoolean("showOnlineStatus", true))
                 if (payload.has("online")) acc.put("online", payload.optBoolean("online", false))
                 if (payload.has("verified")) acc.put("verified", payload.optBoolean("verified", false))
-                if (payload.has("accountStatus")) acc.put("accountStatus", payload.optString("accountStatus", "active"))
+                if (payload.has("accountStatus")) acc.put("accountStatus", payload.optCleanString("accountStatus", "active"))
                 if (payload.has("bannedByAdmin")) acc.put("bannedByAdmin", payload.optBoolean("bannedByAdmin", false))
                 acc.put("updatedAtSec", payload.optLong("updatedAtSec", System.currentTimeMillis() / 1000L))
                 root.put(resolvedKey, acc)
             }
-            val peerHandle = payload.optString("username", "")
+            val peerHandle = payload.optCleanString("username", "")
             val allKeys = root.keys()
             while (allKeys.hasNext()) {
                 val k = allKeys.next()
@@ -3021,14 +3428,14 @@ class LocalAuthStore(context: Context) {
                         (peerHandle.isNotBlank() && c.optString("username").equals(peerHandle, ignoreCase = true))
                     ) {
                         if (payload.has("displayName") && !c.optBoolean("customRenamed", false)) {
-                            c.put("name", payload.optString("displayName"))
+                            c.put("name", payload.optCleanString("displayName"))
                         }
                         if (peerHandle.isNotBlank()) c.put("username", peerHandle)
-                        if (payload.has("bio")) c.put("bio", payload.optString("bio"))
+                        if (payload.has("bio")) c.put("bio", payload.optCleanString("bio"))
                         if (payload.has("photoData")) c.put("photoData", payload.opt("photoData"))
                         if (payload.has("bannerData")) c.put("bannerData", payload.opt("bannerData"))
                         if (payload.has("online")) c.put("online", payload.optBoolean("online", false))
-                        if (payload.has("accountStatus")) c.put("accountStatus", payload.optString("accountStatus", "active"))
+                        if (payload.has("accountStatus")) c.put("accountStatus", payload.optCleanString("accountStatus", "active"))
                         c.put("updatedAtSec", System.currentTimeMillis() / 1000L)
                         changed = true
                     }
@@ -3040,18 +3447,34 @@ class LocalAuthStore(context: Context) {
     }
 
     suspend fun applyRemoteTypingStatus(payload: JSONObject) = withContext(Dispatchers.IO) {
-        val ownerKey = payload.optString("userId", "")
-        val contactId = payload.optString("contactId", "")
+        val ownerCandidates = listOf(
+            payload.optCleanString("userId"),
+            payload.optCleanString("recipientUserId"),
+            payload.optCleanString("recipientUsername"),
+            payload.optCleanString("to"),
+            payload.optCleanString("target")
+        ).filter { it.isNotBlank() }.distinct()
+        val contactId = payload.optCleanString("contactId")
+        val senderId = payload.optCleanString("senderUserId").ifBlank { payload.optCleanString("from") }
+        val senderHandle = payload.optCleanString("senderUsername")
+            .ifBlank { payload.optCleanString("from") }
+            .trim()
+            .removePrefix("@")
         val typing = payload.optBoolean("typing", false)
-        if (ownerKey.isBlank() || contactId.isBlank()) return@withContext
+        if (ownerCandidates.isEmpty()) return@withContext
         mutex.withLock {
             val root = readRootUnlocked()
-            val resolvedKey = findAccountKeyByUsernameUnlocked(root, ownerKey) ?: return@withLock
+            val resolvedKey = ownerCandidates.firstNotNullOfOrNull {
+                findAccountKeyByUsernameUnlocked(root, it)
+            } ?: return@withLock
             val acc = root.optJSONObject(resolvedKey) ?: return@withLock
             val contacts = acc.optJSONArray("contacts") ?: return@withLock
             for (i in 0 until contacts.length()) {
                 val c = contacts.optJSONObject(i) ?: continue
-                if (c.optString("id") == contactId) {
+                val matchesByPeer = (senderId.isNotBlank() && c.optString("peerUid") == senderId) ||
+                    (senderHandle.isNotBlank() && c.optString("username").equals(senderHandle, ignoreCase = true))
+                val matchesById = contactId.isNotBlank() && c.optString("id") == contactId
+                if (matchesByPeer || matchesById) {
                     c.put("typing", typing)
                     root.put(resolvedKey, acc)
                     writeRootUnlocked(root)
@@ -3118,6 +3541,7 @@ class LocalAuthStore(context: Context) {
                 }
                 current.put("messages", localMsgs)
             }
+            consolidateDuplicateChatThreadsUnlocked(root, resolvedKey, current)
             root.put(resolvedKey, current)
             writeRootUnlocked(root)
         }

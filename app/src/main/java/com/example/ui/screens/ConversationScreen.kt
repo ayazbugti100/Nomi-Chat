@@ -54,6 +54,7 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Verified
@@ -153,6 +154,7 @@ fun ConversationScreen(
     onSendCameraBitmap: (Bitmap) -> Unit = {},
     onSendFileUri: (Uri) -> Unit = {},
     onVoiceCallInitiated: () -> Unit = {},
+    onVideoCallInitiated: () -> Unit = {},
     onReportContact: (String) -> Unit,
     onToggleBlockContact: () -> Unit = {},
     onToggleArchiveContact: () -> Unit = {},
@@ -432,7 +434,6 @@ fun ConversationScreen(
                             !networkStatus.isConnected -> onShowNotice(NetworkConnectivityObserver.NO_INTERNET_POPUP_MESSAGE)
                             else -> {
                                 onVoiceCallInitiated()
-                                showInAppCallDialog = true
                             }
                         }
                     },
@@ -441,6 +442,26 @@ fun ConversationScreen(
                     Icon(
                         imageVector = Icons.Default.Call,
                         contentDescription = "Voice call",
+                        tint = Color.White
+                    )
+                }
+
+                // Video Call Icon Button
+                IconButton(
+                    onClick = {
+                        when {
+                            isMessagingDisabled -> onShowNotice("Cannot call a blocked or banned user.")
+                            !networkStatus.isConnected -> onShowNotice(NetworkConnectivityObserver.NO_INTERNET_POPUP_MESSAGE)
+                            else -> {
+                                onVideoCallInitiated()
+                            }
+                        }
+                    },
+                    modifier = Modifier.testTag("header_video_call_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Videocam,
+                        contentDescription = "Video call",
                         tint = Color.White
                     )
                 }

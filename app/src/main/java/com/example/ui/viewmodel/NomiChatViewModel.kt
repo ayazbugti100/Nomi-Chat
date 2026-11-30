@@ -35,6 +35,7 @@ import com.example.data.preferences.UserAppPreferences
 import com.example.data.preferences.UserPreferencesRepository
 import com.example.data.repository.NomiDataSource
 import com.example.data.websocket.WsConnectionState
+import com.example.webrtc.CallSessionState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -71,8 +72,80 @@ class NomiChatViewModel(
     private val smartReplyRepository: SmartReplyRepository,
     private val preferencesRepository: UserPreferencesRepository,
     private val currentUserId: String,
-    private val networkObserver: NetworkConnectivityObserver? = null
+    private val networkObserver: NetworkConnectivityObserver? = null,
+    private val applicationContext: Context? = null
 ) : ViewModel() {
+
+    val callCoordinator = com.example.webrtc.WebRtcCallCoordinator(
+        scope = viewModelScope,
+        currentUserId = currentUserId,
+        profileProvider = { (profileState.value as? UiState.Success)?.data },
+        threadLookupByPeer = { uid, username ->
+            val contacts = (allContactsState.value as? UiState.Success)?.data.orEmpty()
+            contacts.firstOrNull {
+                (uid.isNotBlank() && it.peerUid == uid) ||
+                    (username.isNotBlank() && it.username.equals(username, ignoreCase = true))
+            }
+        },
+        signalSender = com.example.webrtc.CallSignalSender { eventType, userId, payload ->
+            repository.sendCallSignal(eventType, userId, payload)
+        },
+        mediaEngineFactory = {
+            val ctx = applicationContext ?: throw IllegalStateException("Context unavailable for WebRTC")
+            com.example.webrtc.AndroidWebRtcMediaEngine(ctx)
+        },
+        onCallSummaryLogged = { contactId, mediaType, durationSec, direction, outcomeText ->
+            viewModelScope.launch {
+                repository.sendMessage(
+                    userId = currentUserId,
+                    contactId = contactId,
+                    sender = if (direction == com.example.webrtc.CallDirection.OUTGOING) "me" else "them",
+                    text = outcomeText,
+                    aiGenerated = false,
+                    messageType = "call",
+                    durationSec = durationSec
+                )
+            }
+        }
+    )
+
+    val callSessionState: StateFlow<CallSessionState> = callCoordinator.callState
+
+    fun startVoiceCall(contact: ChatThread) {
+        if (contact.isBanned || contact.blocked) {
+            _popupMessage.value = "Cannot call a blocked or banned user."
+            return
+        }
+        callCoordinator.startOutgoingCall(contact, com.example.webrtc.CallMediaType.VOICE)
+    }
+
+    fun startVideoCall(contact: ChatThread) {
+        if (contact.isBanned || contact.blocked) {
+            _popupMessage.value = "Cannot call a blocked or banned user."
+            return
+        }
+        callCoordinator.startOutgoingCall(contact, com.example.webrtc.CallMediaType.VIDEO)
+    }
+
+    fun endActiveCall() = callCoordinator.endActiveCall()
+    fun acceptIncomingCall() = callCoordinator.acceptIncomingCall()
+    fun declineIncomingCall() = callCoordinator.declineIncomingCall()
+    fun toggleMicMute() = callCoordinator.toggleMicMute()
+    fun toggleSpeakerphone() = callCoordinator.toggleSpeakerphone()
+    fun toggleLocalVideo() = callCoordinator.toggleLocalVideo()
+    fun switchCamera() = callCoordinator.switchCamera()
+    fun setMinimized(minimized: Boolean) = callCoordinator.setMinimized(minimized)
+
+    private fun startWebRtcSignalingLoop() {
+        if (isLoggedOut) return
+        viewModelScope.launch {
+            repository.observeIncomingCallSignals(currentUserId).collect { signal ->
+                if (!isLoggedOut) {
+                    callCoordinator.handleSignalEvent(signal)
+                }
+            }
+        }
+    }
 
     val isCloudSession: Boolean = repository.requiresInitialCloudSetup
 
@@ -102,7 +175,12 @@ class NomiChatViewModel(
 
     private var incomingSyncJob: Job? = null
     private var presenceHeartbeatJob: Job? = null
+    private var networkRecoveryJob: Job? = null
+    private var storyExpiryJob: Job? = null
+    private var incomingAlertsJob: Job? = null
     private var isAppInForeground: Boolean = false
+    @Volatile
+    private var isLoggedOut: Boolean = false
 
     private val _incomingNotificationEvents = MutableSharedFlow<IncomingMessageAlert>(extraBufferCapacity = 24)
     val incomingNotificationEvents: Flow<IncomingMessageAlert> = _incomingNotificationEvents.asSharedFlow()
@@ -514,6 +592,7 @@ class NomiChatViewModel(
         observeActiveBannedGuard()
         observeNetworkRecovery()
         startStoryExpiryLoop()
+        startWebRtcSignalingLoop()
     }
 
     private fun observeActiveThreadReadReceipts() {
@@ -593,6 +672,7 @@ class NomiChatViewModel(
     }
 
     private fun startIncomingSyncLoop() {
+        if (isLoggedOut) return
         incomingSyncJob?.cancel()
         incomingSyncJob = viewModelScope.launch {
             repository.startIncomingSync(currentUserId) { _activeContactId.value }
@@ -600,9 +680,11 @@ class NomiChatViewModel(
     }
 
     private fun startStoryExpiryLoop() {
-        viewModelScope.launch {
+        if (isLoggedOut) return
+        storyExpiryJob?.cancel()
+        storyExpiryJob = viewModelScope.launch {
             repository.purgeExpiredStories(currentUserId)
-            while (isActive) {
+            while (isActive && !isLoggedOut) {
                 delay(STORY_EXPIRY_CHECK_MS)
                 storyNowTickMs.value = System.currentTimeMillis()
                 repository.purgeExpiredStories(currentUserId)
@@ -611,8 +693,11 @@ class NomiChatViewModel(
     }
 
     private fun observeIncomingMessageAlerts() {
-        viewModelScope.launch {
+        if (isLoggedOut) return
+        incomingAlertsJob?.cancel()
+        incomingAlertsJob = viewModelScope.launch {
             repository.incomingAlerts.collect { alert ->
+                if (isLoggedOut) return@collect
                 val matchesUser = alert.recipientUserId.isEmpty() || alert.recipientUserId == currentUserId
                 if (!matchesUser) return@collect
                 if (!preferences.value.notificationsEnabled) return@collect
@@ -638,13 +723,21 @@ class NomiChatViewModel(
     private var lastForegroundSyncMs: Long = 0L
 
     fun setAppForeground(inForeground: Boolean) {
+        if (isLoggedOut) {
+            presenceHeartbeatJob?.cancel()
+            return
+        }
         isAppInForeground = inForeground
         if (inForeground) {
             storyNowTickMs.value = System.currentTimeMillis()
+            if (incomingSyncJob?.isActive != true) {
+                startIncomingSyncLoop()
+            }
         }
         presenceHeartbeatJob?.cancel()
         if (inForeground) {
             presenceHeartbeatJob = viewModelScope.launch {
+                if (isLoggedOut) return@launch
                 repository.setUserPresence(currentUserId, true)
                 repository.purgeExpiredStories(currentUserId)
                 val now = System.currentTimeMillis()
@@ -652,39 +745,53 @@ class NomiChatViewModel(
                     lastForegroundSyncMs = now
                     launch { repository.refreshUserData(currentUserId) }
                 }
-                while (isActive) {
+                while (isActive && !isLoggedOut) {
                     delay(PRESENCE_HEARTBEAT_MS)
                     repository.setUserPresence(currentUserId, true)
                 }
             }
         } else {
             viewModelScope.launch {
-                repository.setUserPresence(currentUserId, false)
+                if (!isLoggedOut) {
+                    repository.setUserPresence(currentUserId, false)
+                }
             }
         }
     }
 
     fun prepareImmediateLogout() {
+        isLoggedOut = true
+        isAppInForeground = false
+        typingJob?.cancel()
         presenceHeartbeatJob?.cancel()
         incomingSyncJob?.cancel()
+        networkRecoveryJob?.cancel()
+        storyExpiryJob?.cancel()
+        incomingAlertsJob?.cancel()
+        callCoordinator.resetForLogout()
         repository.queueOfflinePresence(currentUserId)
     }
 
     suspend fun setOfflineBeforeLogout() {
+        isLoggedOut = true
         presenceHeartbeatJob?.cancel()
+        incomingSyncJob?.cancel()
         repository.setUserPresence(currentUserId, false)
     }
 
     private fun observeNetworkRecovery() {
-        viewModelScope.launch {
+        if (isLoggedOut) return
+        networkRecoveryJob?.cancel()
+        networkRecoveryJob = viewModelScope.launch {
             var wasDisconnected = !networkStatus.value.isConnected
             networkStatus.collect { status ->
+                if (isLoggedOut) return@collect
                 if (status.isConnected) {
                     if (wasDisconnected) {
                         wasDisconnected = false
                         repository.onNetworkReconnected()
                         ensureInitialSetup()
-                        if (incomingSyncJob?.isActive != true) {
+                        if (!isLoggedOut && incomingSyncJob?.isActive != true) {
                             startIncomingSyncLoop()
                         }
                     }
@@ -705,6 +812,7 @@ class NomiChatViewModel(
     }
 
     fun reconnectCloudSync() {
+        if (isLoggedOut) return
         viewModelScope.launch {
             if (isTransportCurrentlyOffline()) {
                 showOfflinePopup()
@@ -729,7 +837,7 @@ class NomiChatViewModel(
     }
 
     private fun ensureInitialSetup() {
-        if (!repository.requiresInitialCloudSetup) return
+        if (isLoggedOut || !repository.requiresInitialCloudSetup) return
         viewModelScope.launch {
             val prefs = preferencesRepository.preferencesFlow.first()
             val pendingPassword = com.example.data.security.PendingAuthCredentials.consumePassword()

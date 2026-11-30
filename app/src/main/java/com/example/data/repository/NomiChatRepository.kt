@@ -25,11 +25,18 @@ import com.example.data.websocket.NeonWebSocketManager
 import com.example.data.websocket.WsConnectionState
 import com.example.data.websocket.WsEnvelope
 import com.example.data.websocket.WsEventType
+import com.example.webrtc.CallSignalEvent
+import com.example.webrtc.WebRtcSignalCodec
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
@@ -87,6 +94,31 @@ class NomiChatRepository(
 
     override suspend fun verifyActiveBackendConnection(): Boolean {
         return wsManager.verifyConnectionHealth()
+    }
+
+    override fun observeIncomingCallSignals(userId: String): Flow<CallSignalEvent> = flow {
+        val handle = resolveHandle(userId)
+        emitAll(
+            wsManager.incomingEvents.mapNotNull { envelope ->
+                WebRtcSignalCodec.parseIncomingForUser(
+                    envelope = envelope,
+                    selfUserId = userId,
+                    selfUsername = handle
+                )
+            }
+        )
+    }
+
+    override suspend fun sendCallSignal(
+        eventType: String,
+        userId: String,
+        payload: JSONObject
+    ): Boolean {
+        return wsManager.sendOrQueue(
+            eventType = eventType,
+            userId = userId,
+            payload = payload
+        )
     }
 
     override fun observeUserProfile(userId: String): Flow<UserProfile?> =
@@ -560,14 +592,21 @@ class NomiChatRepository(
         val res = store.setContactTyping(userId, contactId, isTyping)
         if (res.isSuccess) {
             val thread = store.getThreadSnapshot(userId, contactId)
+            val senderHandle = resolveHandle(userId)
+            val peerTarget = thread?.peerUid.orEmpty().ifBlank { thread?.username.orEmpty() }
             wsManager.sendOrQueue(
                 eventType = WsEventType.TYPING_STATUS,
                 userId = userId,
                 payload = JSONObject().apply {
                     put("senderUserId", userId)
+                    put("senderUsername", senderHandle)
                     put("contactId", contactId)
-                    put("userId", thread?.peerUid.orEmpty())
+                    put("userId", peerTarget)
+                    put("recipientUserId", thread?.peerUid.orEmpty())
                     put("recipientUsername", thread?.username.orEmpty())
+                    put("to", peerTarget)
+                    put("target", peerTarget)
+                    put("recipient", thread?.username.orEmpty().ifBlank { thread?.peerUid.orEmpty() })
                     put("typing", isTyping)
                 },
                 dedupeKey = "typing_${userId}_$contactId"
@@ -590,7 +629,7 @@ class NomiChatRepository(
         replyToSender: String?,
         replyToMessageId: String?
     ): Result<Unit> {
-        val res = store.sendMessage(
+        val res = store.sendMessageWithDispatchSnapshot(
             usernameKey = userId,
             contactId = contactId,
             sender = sender,
@@ -604,49 +643,55 @@ class NomiChatRepository(
             replyToSender = replyToSender,
             replyToMessageId = replyToMessageId
         )
-        if (res.isSuccess && sender == "me") {
-            val thread = store.getThreadSnapshot(userId, contactId)
-            val sentMsg = store.getLastSentMessageSnapshot(userId, contactId)
-            val senderProfile = store.getAccountSnapshot(userId)
-            val senderHandle = senderProfile?.username?.ifBlank { resolveHandle(userId) } ?: resolveHandle(userId)
-            val payload = JSONObject().apply {
-                val peerTarget = thread?.peerUid.orEmpty().ifBlank { thread?.username.orEmpty() }
-                put("senderUserId", userId)
-                put("senderUsername", senderHandle)
-                put("senderDisplayName", senderProfile?.displayName?.ifBlank { senderHandle } ?: senderHandle)
-                put("senderBio", senderProfile?.bio.orEmpty())
-                put("senderPhotoData", senderProfile?.photoData ?: JSONObject.NULL)
-                put("senderBannerData", senderProfile?.bannerData ?: JSONObject.NULL)
-                put("recipientUserId", thread?.peerUid.orEmpty())
-                put("recipientUsername", thread?.username.orEmpty())
-                put("to", peerTarget)
-                put("target", peerTarget)
-                put("recipient", thread?.username.orEmpty().ifBlank { thread?.peerUid.orEmpty() })
-                put("from", senderHandle.ifBlank { userId })
-                put("sender", senderHandle.ifBlank { userId })
-                put("roomId", "chat_${listOf(userId, peerTarget).filter { it.isNotBlank() }.sorted().joinToString("_")}")
-                put("senderContactId", contactId)
-                put("contactId", contactId)
-                put("senderMessageId", sentMsg?.id.orEmpty())
-                put("messageId", sentMsg?.id.orEmpty())
-                put("text", sentMsg?.text ?: text)
-                put("messageType", sentMsg?.messageType ?: messageType)
-                put("mediaData", (sentMsg?.mediaData ?: mediaData) ?: JSONObject.NULL)
-                put("durationSec", sentMsg?.durationSec ?: durationSec)
-                put("timeLabel", sentMsg?.timeLabel.orEmpty())
-                put("createdAtSec", sentMsg?.createdAt?.seconds ?: (System.currentTimeMillis() / 1000L))
-                put("replyToText", (sentMsg?.replyToText ?: replyToText) ?: JSONObject.NULL)
-                put("replyToSender", (sentMsg?.replyToSender ?: replyToSender) ?: JSONObject.NULL)
-                put("replyToMessageId", (sentMsg?.replyToMessageId ?: replyToMessageId) ?: JSONObject.NULL)
+        res.onSuccess { snapshot ->
+            if (sender == "me") {
+                val sentMsg = snapshot.sentMessage
+                val senderProfile = snapshot.senderProfile
+                val senderHandle = senderProfile.username.ifBlank { resolveHandle(userId) }
+                val peerUid = snapshot.peerUid.trim()
+                val peerUsername = snapshot.peerUsername.trim().removePrefix("@").lowercase()
+                val peerTarget = peerUid.ifBlank { peerUsername }
+                val payload = JSONObject().apply {
+                    put("senderUserId", userId)
+                    put("senderUsername", senderHandle)
+                    put("senderDisplayName", senderProfile.displayName.ifBlank { senderHandle })
+                    put("senderBio", senderProfile.bio)
+                    put("senderPhotoData", senderProfile.photoData ?: JSONObject.NULL)
+                    put("senderBannerData", senderProfile.bannerData ?: JSONObject.NULL)
+                    put("recipientUserId", peerUid)
+                    put("recipientUsername", peerUsername)
+                    put("to", peerTarget)
+                    put("target", peerTarget)
+                    put("recipient", peerUsername.ifBlank { peerUid })
+                    put("from", senderHandle.ifBlank { userId })
+                    put("sender", senderHandle.ifBlank { userId })
+                    put(
+                        "roomId",
+                        "chat_${listOf(userId, peerTarget).filter { it.isNotBlank() }.sorted().joinToString("_")}"
+                    )
+                    put("senderContactId", contactId)
+                    put("contactId", contactId)
+                    put("senderMessageId", sentMsg.id)
+                    put("messageId", sentMsg.id)
+                    put("text", sentMsg.text)
+                    put("messageType", sentMsg.messageType)
+                    put("mediaData", (sentMsg.mediaData ?: mediaData) ?: JSONObject.NULL)
+                    put("durationSec", sentMsg.durationSec)
+                    put("timeLabel", sentMsg.timeLabel)
+                    put("createdAtSec", sentMsg.createdAt?.seconds ?: (System.currentTimeMillis() / 1000L))
+                    put("replyToText", (sentMsg.replyToText ?: replyToText) ?: JSONObject.NULL)
+                    put("replyToSender", (sentMsg.replyToSender ?: replyToSender) ?: JSONObject.NULL)
+                    put("replyToMessageId", (sentMsg.replyToMessageId ?: replyToMessageId) ?: JSONObject.NULL)
+                }
+                wsManager.sendOrQueue(
+                    eventType = WsEventType.MESSAGE_SEND,
+                    userId = userId,
+                    payload = payload,
+                    dedupeKey = sentMsg.id.takeIf { it.isNotBlank() }?.let { "msg_$it" } ?: ""
+                )
             }
-            wsManager.sendOrQueue(
-                eventType = WsEventType.MESSAGE_SEND,
-                userId = userId,
-                payload = payload,
-                dedupeKey = sentMsg?.id?.takeIf { it.isNotBlank() }?.let { "msg_$it" } ?: ""
-            )
         }
-        return res
+        return res.map { }
     }
 
     override suspend fun deleteMessage(
@@ -680,130 +725,148 @@ class NomiChatRepository(
 
     override suspend fun startIncomingSync(userId: String, activeContactIdProvider: () -> String?) {
         val handle = resolveHandle(userId)
-        wsManager.attachSession(userId, handle)
         try {
-            wsManager.incomingEvents.collect { envelope ->
-                when (envelope.type) {
-                    WsEventType.MESSAGE_SEND -> {
-                        val recipient = envelope.payload.optString("recipientUserId")
-                            .ifBlank { envelope.payload.optString("to") }
-                            .ifBlank { envelope.payload.optString("target") }
-                        val recipientHandle = envelope.payload.optString("recipientUsername")
-                            .ifBlank { envelope.payload.optString("recipient") }
-                        val senderId = envelope.payload.optString("senderUserId")
-                            .ifBlank { envelope.payload.optString("from") }
-                            .ifBlank { envelope.payload.optString("sender") }
-                            .ifBlank { envelope.userId }
-                        val senderHandle = envelope.payload.optString("senderUsername")
-                            .ifBlank { envelope.payload.optString("from") }
+            coroutineScope {
+                val collectorJob = launch(start = CoroutineStart.UNDISPATCHED) {
+                    wsManager.incomingEvents.collect { envelope ->
+                        when (envelope.type) {
+                            WsEventType.MESSAGE_SEND -> {
+                                val p = envelope.payload
+                                val recipient = p.optString("recipientUserId").takeIf { !p.isNull("recipientUserId") && !it.equals("null", true) }.orEmpty()
+                                    .ifBlank { p.optString("to").takeIf { !p.isNull("to") && !it.equals("null", true) }.orEmpty() }
+                                    .ifBlank { p.optString("target").takeIf { !p.isNull("target") && !it.equals("null", true) }.orEmpty() }
+                                val recipientHandle = p.optString("recipientUsername").takeIf { !p.isNull("recipientUsername") && !it.equals("null", true) }.orEmpty()
+                                    .ifBlank { p.optString("recipient").takeIf { !p.isNull("recipient") && !it.equals("null", true) }.orEmpty() }
+                                val senderId = p.optString("senderUserId").takeIf { !p.isNull("senderUserId") && !it.equals("null", true) }.orEmpty()
+                                    .ifBlank { p.optString("from").takeIf { !p.isNull("from") && !it.equals("null", true) }.orEmpty() }
+                                    .ifBlank { p.optString("sender").takeIf { !p.isNull("sender") && !it.equals("null", true) }.orEmpty() }
+                                    .ifBlank { envelope.userId }
+                                val senderHandle = p.optString("senderUsername").takeIf { !p.isNull("senderUsername") && !it.equals("null", true) }.orEmpty()
+                                    .ifBlank { p.optString("from").takeIf { !p.isNull("from") && !it.equals("null", true) }.orEmpty() }
+                                    .ifBlank { p.optString("sender").takeIf { !p.isNull("sender") && !it.equals("null", true) }.orEmpty() }
 
-                        val isFromMe = (senderId.isNotBlank() && senderId == userId) ||
-                            (handle.isNotBlank() && senderHandle.equals(handle, ignoreCase = true))
+                                val normSelfHandle = normalizeUsername(handle)
+                                val normSelfId = normalizeUsername(userId)
+                                val normSenderId = normalizeUsername(senderId)
+                                val normSenderHandle = normalizeUsername(senderHandle)
+                                val normRecipient = normalizeUsername(recipient)
+                                val normRecipientHandle = normalizeUsername(recipientHandle)
 
-                        val matchesSelf = recipient == userId ||
-                            (handle.isNotBlank() && recipientHandle.equals(handle, ignoreCase = true)) ||
-                            (recipient.isNotBlank() && (recipient.equals(handle, ignoreCase = true) || recipient == userId))
+                                val isFromMe = (senderId.isNotBlank() && senderId == userId) ||
+                                    (normSelfId.isNotBlank() && normSenderId == normSelfId) ||
+                                    (normSelfHandle.isNotBlank() && (normSenderHandle == normSelfHandle || normSenderId == normSelfHandle))
 
-                        if (matchesSelf && !isFromMe) {
-                            store.applyIncomingRemoteMessage(envelope.payload)
-                            val senderContactId = envelope.payload.optString("senderContactId", envelope.payload.optString("contactId"))
-                            val senderMsgId = envelope.payload.optString("senderMessageId", envelope.payload.optString("messageId"))
-                            if (senderId.isNotBlank() && senderContactId.isNotBlank()) {
-                                wsManager.sendOrQueue(
-                                    eventType = WsEventType.MESSAGE_RECEIPT,
-                                    userId = userId,
-                                    payload = JSONObject().apply {
-                                        put("userId", senderId)
-                                        put("contactId", senderContactId)
-                                        put("messageId", senderMsgId)
-                                        put("receiptStatus", MessageReceiptStatus.DELIVERED.key)
-                                        put("to", senderId)
-                                    },
-                                    dedupeKey = "delivered_${senderId}_$senderMsgId"
+                                val matchesSelf = (recipient.isNotBlank() && recipient == userId) ||
+                                    (normSelfId.isNotBlank() && (normRecipient == normSelfId || normRecipientHandle == normSelfId)) ||
+                                    (normSelfHandle.isNotBlank() && (normRecipientHandle == normSelfHandle || normRecipient == normSelfHandle))
+
+                                if (matchesSelf && !isFromMe) {
+                                    store.applyIncomingRemoteMessage(p, fallbackRecipientUserId = userId)
+                                    val senderContactId = p.optString("senderContactId", p.optString("contactId"))
+                                    val senderMsgId = p.optString("senderMessageId", p.optString("messageId"))
+                                    if (senderId.isNotBlank() && senderContactId.isNotBlank()) {
+                                        wsManager.sendOrQueue(
+                                            eventType = WsEventType.MESSAGE_RECEIPT,
+                                            userId = userId,
+                                            payload = JSONObject().apply {
+                                                put("userId", senderId)
+                                                put("recipientUserId", senderId)
+                                                if (senderHandle.isNotBlank()) put("recipientUsername", senderHandle)
+                                                put("contactId", senderContactId)
+                                                put("messageId", senderMsgId)
+                                                put("receiptStatus", MessageReceiptStatus.DELIVERED.key)
+                                                put("to", senderId)
+                                                put("target", senderId)
+                                            },
+                                            dedupeKey = "delivered_${senderId}_$senderMsgId"
+                                        )
+                                    }
+                                }
+                            }
+                            WsEventType.STORY_VIEW -> {
+                                store.applyRemoteStoryView(envelope.payload)
+                            }
+                            WsEventType.STORY_REACT -> {
+                                store.applyRemoteStoryReaction(envelope.payload)
+                            }
+                            WsEventType.STORY_POST -> {
+                                val authorId = envelope.payload.optString("userId").ifBlank { envelope.payload.optString("authorUid") }
+                                if (authorId != userId) {
+                                    store.applyRemoteStoryPost(envelope.payload)
+                                }
+                            }
+                            WsEventType.MESSAGE_DELETE -> {
+                                store.applyRemoteMessageDelete(envelope.payload)
+                            }
+                            WsEventType.MESSAGE_RECEIPT,
+                            WsEventType.MESSAGE_DELIVERED -> {
+                                store.applyRemoteReceiptUpdate(envelope.payload)
+                            }
+                            WsEventType.PROFILE_UPDATE,
+                            WsEventType.PRIVACY_UPDATE,
+                            WsEventType.USER_PRESENCE -> {
+                                store.applyRemoteProfileUpdate(envelope.payload)
+                            }
+                            WsEventType.TYPING_STATUS -> {
+                                store.applyRemoteTypingStatus(envelope.payload)
+                            }
+                            WsEventType.MODERATION_ALERT -> {
+                                val p = envelope.payload
+                                store.appendModerationAlert(
+                                    alertType = p.optString("alertType", "report"),
+                                    reportedUid = p.optString("reportedUid", ""),
+                                    reportedUsername = p.optString("reportedUsername", ""),
+                                    reportedDisplayName = p.optString("reportedDisplayName", ""),
+                                    reporterUid = p.optString("reporterUid", ""),
+                                    reporterUsername = p.optString("reporterUsername", ""),
+                                    reason = p.optString("reason", "Other"),
+                                    appealMessage = p.optString("appealMessage", ""),
+                                    aiRecommendation = p.optString("aiRecommendation", "KEEP_BANNED"),
+                                    aiRiskLevel = p.optString("aiRiskLevel", "MEDIUM"),
+                                    aiAnalysis = p.optString("aiAnalysis", ""),
+                                    aiPrompt = p.optString("aiPrompt", ""),
+                                    alertId = p.optString("id", envelope.id)
                                 )
+                            }
+                            WsEventType.MODERATION_ACTION -> {
+                                val p = envelope.payload
+                                val action = p.optString("action", "")
+                                val targetUid = p.optString("uid", "")
+                                val targetHandle = p.optString("username", "")
+                                when (action) {
+                                    "ban" -> store.setAccountBanState(
+                                        uid = targetUid,
+                                        username = targetHandle,
+                                        banned = true,
+                                        alertIdToResolve = p.optString("alertId", ""),
+                                        resolvedStatus = "banned"
+                                    )
+                                    "unban", "recover" -> store.setAccountBanState(
+                                        uid = targetUid,
+                                        username = targetHandle,
+                                        banned = false,
+                                        alertIdToResolve = p.optString("alertId", ""),
+                                        resolvedStatus = "recovered"
+                                    )
+                                    "verify" -> store.setAccountVerifiedState(
+                                        uid = targetUid,
+                                        username = targetHandle,
+                                        verified = p.optBoolean("verified", false)
+                                    )
+                                    "ignore" -> store.ignoreModerationAlert(p.optString("alertId", ""))
+                                }
+                            }
+                            WsEventType.SYNC_SNAPSHOT -> {
+                                store.applyRemoteFullSyncSnapshot(userId, envelope.payload)
+                            }
+                            WsEventType.SYNC_REQUEST -> {
+                                wsManager.flushOutboxNow()
                             }
                         }
                     }
-                    WsEventType.STORY_VIEW -> {
-                        store.applyRemoteStoryView(envelope.payload)
-                    }
-                    WsEventType.STORY_REACT -> {
-                        store.applyRemoteStoryReaction(envelope.payload)
-                    }
-                    WsEventType.STORY_POST -> {
-                        val authorId = envelope.payload.optString("userId").ifBlank { envelope.payload.optString("authorUid") }
-                        if (authorId != userId) {
-                            store.applyRemoteStoryPost(envelope.payload)
-                        }
-                    }
-                    WsEventType.MESSAGE_DELETE -> {
-                        store.applyRemoteMessageDelete(envelope.payload)
-                    }
-                    WsEventType.MESSAGE_RECEIPT,
-                    WsEventType.MESSAGE_DELIVERED -> {
-                        store.applyRemoteReceiptUpdate(envelope.payload)
-                    }
-                    WsEventType.PROFILE_UPDATE,
-                    WsEventType.PRIVACY_UPDATE,
-                    WsEventType.USER_PRESENCE -> {
-                        store.applyRemoteProfileUpdate(envelope.payload)
-                    }
-                    WsEventType.TYPING_STATUS -> {
-                        store.applyRemoteTypingStatus(envelope.payload)
-                    }
-                    WsEventType.MODERATION_ALERT -> {
-                        val p = envelope.payload
-                        store.appendModerationAlert(
-                            alertType = p.optString("alertType", "report"),
-                            reportedUid = p.optString("reportedUid", ""),
-                            reportedUsername = p.optString("reportedUsername", ""),
-                            reportedDisplayName = p.optString("reportedDisplayName", ""),
-                            reporterUid = p.optString("reporterUid", ""),
-                            reporterUsername = p.optString("reporterUsername", ""),
-                            reason = p.optString("reason", "Other"),
-                            appealMessage = p.optString("appealMessage", ""),
-                            aiRecommendation = p.optString("aiRecommendation", "KEEP_BANNED"),
-                            aiRiskLevel = p.optString("aiRiskLevel", "MEDIUM"),
-                            aiAnalysis = p.optString("aiAnalysis", ""),
-                            aiPrompt = p.optString("aiPrompt", ""),
-                            alertId = p.optString("id", envelope.id)
-                        )
-                    }
-                    WsEventType.MODERATION_ACTION -> {
-                        val p = envelope.payload
-                        val action = p.optString("action", "")
-                        val targetUid = p.optString("uid", "")
-                        val targetHandle = p.optString("username", "")
-                        when (action) {
-                            "ban" -> store.setAccountBanState(
-                                uid = targetUid,
-                                username = targetHandle,
-                                banned = true,
-                                alertIdToResolve = p.optString("alertId", ""),
-                                resolvedStatus = "banned"
-                            )
-                            "unban", "recover" -> store.setAccountBanState(
-                                uid = targetUid,
-                                username = targetHandle,
-                                banned = false,
-                                alertIdToResolve = p.optString("alertId", ""),
-                                resolvedStatus = "recovered"
-                            )
-                            "verify" -> store.setAccountVerifiedState(
-                                uid = targetUid,
-                                username = targetHandle,
-                                verified = p.optBoolean("verified", false)
-                            )
-                            "ignore" -> store.ignoreModerationAlert(p.optString("alertId", ""))
-                        }
-                    }
-                    WsEventType.SYNC_SNAPSHOT -> {
-                        store.applyRemoteFullSyncSnapshot(userId, envelope.payload)
-                    }
-                    WsEventType.SYNC_REQUEST -> {
-                        wsManager.flushOutboxNow()
-                    }
                 }
+                wsManager.attachSession(userId, handle)
+                collectorJob.join()
             }
         } catch (e: CancellationException) {
             throw e
@@ -829,21 +892,26 @@ class NomiChatRepository(
     }
 
     override fun queueOfflinePresence(userId: String) {
+        wsManager.detachSession()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             runCatching { store.setUserPresence(userId, false) }
-            wsManager.detachSession()
         }
     }
 
     override suspend fun markThreadRead(userId: String, contactId: String): Result<Unit> {
         val thread = store.getThreadSnapshot(userId, contactId)
         val res = store.markThreadRead(userId, contactId)
-        if (res.isSuccess && thread != null && thread.peerUid.isNotBlank()) {
+        if (res.isSuccess && thread != null && (thread.peerUid.isNotBlank() || thread.username.isNotBlank())) {
+            val peerTarget = thread.peerUid.ifBlank { thread.username }
             wsManager.sendOrQueue(
                 eventType = WsEventType.MESSAGE_RECEIPT,
                 userId = userId,
                 payload = JSONObject().apply {
-                    put("userId", thread.peerUid)
+                    put("userId", peerTarget)
+                    put("recipientUserId", thread.peerUid)
+                    put("recipientUsername", thread.username)
+                    put("to", peerTarget)
+                    put("target", peerTarget)
                     put("contactId", contactId)
                     put("messageId", thread.lastMessageId)
                     put("receiptStatus", MessageReceiptStatus.READ.key)
@@ -1320,7 +1388,7 @@ class NomiChatRepository(
                 is LocalAuthOutcome.Success -> {
                     val savedProfile = store.getAccountSnapshot(cleanHandle)
                     val finalUid = savedProfile?.userId?.ifBlank { uid } ?: uid
-                    wsManager?.attachSession(finalUid, cleanHandle)
+                    wsManager?.attachSession(finalUid, cleanHandle, forceReconnect = true)
                     wsManager?.sendOrQueue(
                         eventType = WsEventType.PROFILE_UPDATE,
                         userId = finalUid,
@@ -1382,7 +1450,7 @@ class NomiChatRepository(
                     val uid = snap?.userId?.ifBlank { cleanHandle } ?: cleanHandle
                     val name = snap?.displayName?.ifBlank { cleanHandle } ?: cleanHandle
                     val dob = snap?.dob?.ifBlank { "2000-01-01" } ?: "2000-01-01"
-                    wsManager?.attachSession(uid, cleanHandle)
+                    wsManager?.attachSession(uid, cleanHandle, forceReconnect = true)
                     wsManager?.requestBackendSync(uid)
                     UsernameAuthResult.Success(
                         userId = uid,
@@ -1427,7 +1495,7 @@ class NomiChatRepository(
             )
             if (outcome is UsernameAuthResult.Success) {
                 val snap = store.getAccountSnapshot(outcome.userId)
-                wsManager?.attachSession(outcome.userId, outcome.username)
+                wsManager?.attachSession(outcome.userId, outcome.username, forceReconnect = true)
                 wsManager?.sendOrQueue(
                     eventType = WsEventType.PROFILE_UPDATE,
                     userId = outcome.userId,

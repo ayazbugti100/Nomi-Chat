@@ -78,6 +78,11 @@
     <string name="call_more">More</string>
     <string name="call_share">Share</string>
     <string name="call_end">End</string>
+    <string name="call_flip_camera">Flip</string>
+    <string name="call_accept">Accept</string>
+    <string name="call_decline">Decline</string>
+    <string name="call_voice_desc">Voice call</string>
+    <string name="call_video_desc">Video call</string>
     <string name="default_web_client_id">neon-chat-client-id.apps.googleusercontent.com</string>
 </resources>
 

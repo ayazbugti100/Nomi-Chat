@@ -139,6 +139,20 @@ class UserPreferencesRepository(private val context: Context) {
         }
     }
 
+    suspend fun clearSessionForLogout() {
+        dataStore.edit { prefs ->
+            prefs[Keys.ACTIVE_USER_ID] = ""
+            prefs[Keys.ACTIVE_USERNAME] = ""
+            prefs[Keys.ACTIVE_EMAIL] = ""
+            prefs[Keys.ACTIVE_EMAIL_VERIFIED] = false
+            prefs[Keys.PREFERRED_NAME] = ""
+            prefs[Keys.PREFERRED_USERNAME] = ""
+            prefs[Keys.PREFERRED_DOB] = ""
+            prefs[Keys.AUTH_FLOW_MODE] = AuthFlowMode.GOOGLE_QUICK.name
+            prefs[Keys.RETURNING_IDENTIFIER] = ""
+        }
+    }
+
     suspend fun applyAccountSettings(
         themeMode: ThemeMode,
         notificationsEnabled: Boolean,

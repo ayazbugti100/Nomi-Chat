@@ -1647,6 +1647,81 @@ val Icons.Filled.Videocam: ImageVector
         }.also { _filled_videocam = it }
     }
 
+private var _filled_videocamOff: ImageVector? = null
+val Icons.Filled.VideocamOff: ImageVector
+    get() {
+        _filled_videocamOff?.let { return it }
+        return materialIcon(name = "filled.VideocamOff") {
+            materialPath {
+                moveTo(21.0f, 6.5f)
+                lineToRelative(-4.0f, 4.0f)
+                verticalLineTo(7.0f)
+                curveToRelative(0f, -0.55f, -0.45f, -1.0f, -1.0f, -1.0f)
+                horizontalLineTo(9.82f)
+                lineTo(21.0f, 17.18f)
+                verticalLineTo(6.5f)
+                close()
+                moveTo(3.27f, 2.0f)
+                lineTo(2.0f, 3.27f)
+                lineTo(4.73f, 6.0f)
+                horizontalLineTo(4.0f)
+                curveToRelative(-0.55f, 0f, -1.0f, 0.45f, -1.0f, 1.0f)
+                verticalLineToRelative(10.0f)
+                curveToRelative(0f, 0.55f, 0.45f, 1.0f, 1.0f, 1.0f)
+                horizontalLineToRelative(12.0f)
+                curveToRelative(0.21f, 0f, 0.39f, -0.08f, 0.54f, -0.18f)
+                lineTo(19.73f, 21.0f)
+                lineTo(21.0f, 19.73f)
+                lineTo(3.27f, 2.0f)
+                close()
+            }
+        }.also { _filled_videocamOff = it }
+    }
+
+private var _filled_cameraswitch: ImageVector? = null
+val Icons.Filled.Cameraswitch: ImageVector
+    get() {
+        _filled_cameraswitch?.let { return it }
+        return materialIcon(name = "filled.Cameraswitch") {
+            materialPath {
+                moveTo(16.0f, 7.0f)
+                horizontalLineToRelative(-1.0f)
+                lineToRelative(-1.0f, -1.0f)
+                horizontalLineToRelative(-4.0f)
+                lineTo(9.0f, 7.0f)
+                horizontalLineTo(8.0f)
+                curveTo(6.9f, 7.0f, 6.0f, 7.9f, 6.0f, 9.0f)
+                verticalLineToRelative(6.0f)
+                curveToRelative(0f, 1.1f, 0.9f, 2.0f, 2.0f, 2.0f)
+                horizontalLineToRelative(8.0f)
+                curveToRelative(1.1f, 0f, 2.0f, -0.9f, 2.0f, -2.0f)
+                verticalLineTo(9.0f)
+                curveToRelative(0f, -1.1f, -0.9f, -2.0f, -2.0f, -2.0f)
+                close()
+                moveTo(12.0f, 14.0f)
+                curveToRelative(-1.1f, 0f, -2.0f, -0.9f, -2.0f, -2.0f)
+                reflectiveCurveToRelative(0.9f, -2.0f, 2.0f, -2.0f)
+                reflectiveCurveToRelative(2.0f, 0.9f, 2.0f, 2.0f)
+                reflectiveCurveToRelative(-0.9f, 2.0f, -2.0f, 2.0f)
+                close()
+                moveTo(8.57f, 0.51f)
+                lineToRelative(4.48f, 4.48f)
+                verticalLineTo(2.04f)
+                curveToRelative(4.72f, 0.47f, 8.48f, 4.23f, 8.95f, 8.95f)
+                horizontalLineToRelative(2.0f)
+                curveTo(23.34f, 3.03f, 15.49f, -1.58f, 8.57f, 0.51f)
+                close()
+                moveTo(10.95f, 21.96f)
+                curveToRelative(-4.72f, -0.47f, -8.48f, -4.23f, -8.95f, -8.95f)
+                horizontalLineTo(0.0f)
+                curveToRelative(0.66f, 7.97f, 8.51f, 12.58f, 15.43f, 10.48f)
+                lineToRelative(-4.48f, -4.48f)
+                verticalLineToRelative(2.95f)
+                close()
+            }
+        }.also { _filled_cameraswitch = it }
+    }
+
 private var _filled_visibility: ImageVector? = null
 val Icons.Filled.Visibility: ImageVector
     get() {

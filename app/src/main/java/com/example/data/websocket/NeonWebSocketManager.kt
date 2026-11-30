@@ -8,6 +8,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -29,6 +30,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.min
 
 /**
@@ -43,13 +45,15 @@ import kotlin.math.min
  */
 class NeonWebSocketManager private constructor(
     context: Context,
-    private val networkObserver: NetworkConnectivityObserver
+    private val networkObserver: NetworkConnectivityObserver,
+    outboxFileName: String = "nomi_ws_outbox.json"
 ) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val outboxStore = WebSocketOutboxStore(File(appContext.filesDir, "nomi_ws_outbox.json"))
+    private val outboxStore = WebSocketOutboxStore(File(appContext.filesDir, outboxFileName))
     private val socketMutex = Mutex()
     private val drainMutex = Mutex()
+    private val sessionGeneration = AtomicLong(0L)
 
     private val client: OkHttpClient = OkHttpClient.Builder()
         .pingInterval(HEARTBEAT_INTERVAL_SEC, TimeUnit.SECONDS)
@@ -68,11 +72,17 @@ class NeonWebSocketManager private constructor(
 
     val pendingCount: StateFlow<Int> = outboxStore.pendingCount
 
-    private val _incomingEvents = MutableSharedFlow<WsEnvelope>(extraBufferCapacity = 128)
+    private val _incomingEvents = MutableSharedFlow<WsEnvelope>(
+        extraBufferCapacity = 256,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
     val incomingEvents: SharedFlow<WsEnvelope> = _incomingEvents.asSharedFlow()
 
     @Volatile
     private var currentSocket: WebSocket? = null
+
+    @Volatile
+    private var authenticatedSocket: WebSocket? = null
 
     @Volatile
     private var activeUserId: String = ""
@@ -104,10 +114,10 @@ class NeonWebSocketManager private constructor(
                 } else {
                     if (_activeSocketUrl.value.isBlank()) {
                         _connectionState.value = WsConnectionState.LOCAL_SYNC
-                        if (activeUserId.isNotBlank()) {
+                        if (!isDetached && activeUserId.isNotBlank()) {
                             flushOutboxNow()
                         }
-                    } else if (wasOffline || currentSocket == null) {
+                    } else if (wasOffline || currentSocket == null || authenticatedSocket !== currentSocket) {
                         if (!isDetached && activeUserId.isNotBlank()) {
                             reconnectAttempt = 0
                             ensureConnectedNow()
@@ -118,15 +128,27 @@ class NeonWebSocketManager private constructor(
         }
     }
 
-    fun attachSession(userId: String, username: String = "") {
+    fun attachSession(userId: String, username: String = "", forceReconnect: Boolean = false) {
         val cleanUid = userId.trim()
-        val cleanHandle = username.trim().lowercase()
+        val cleanHandle = username.trim().removePrefix("@").lowercase()
         if (cleanUid.isBlank()) return
-        val userChanged = cleanUid != activeUserId || (cleanHandle.isNotBlank() && cleanHandle != activeUsername)
+
+        val prevUid = activeUserId
+        val prevHandle = activeUsername
+        val userChanged = isDetached ||
+            cleanUid != prevUid ||
+            (cleanHandle.isNotBlank() && cleanHandle != prevHandle)
+
         isDetached = false
         activeUserId = cleanUid
         if (cleanHandle.isNotBlank()) {
             activeUsername = cleanHandle
+        } else if (cleanUid != prevUid) {
+            activeUsername = ""
+        }
+
+        if (userChanged || forceReconnect) {
+            sessionGeneration.incrementAndGet()
         }
 
         if (_activeSocketUrl.value.isBlank()) {
@@ -134,82 +156,115 @@ class NeonWebSocketManager private constructor(
             scope.launch {
                 flushOutboxNow()
             }
-        } else {
-            if (userChanged) {
-                reconnectAttempt = 0
-                reconnectJob?.cancel()
-                closeCurrentSocketQuietly()
-                ensureConnectedNow()
-            } else if (currentSocket == null) {
-                ensureConnectedNow()
-            } else {
-                sendAuthAndRoomJoin(cleanUid, activeUsername)
+            return
+        }
+
+        val existingSock = currentSocket
+        val isHealthyAuthSocket = existingSock != null && authenticatedSocket === existingSock
+        if (userChanged || forceReconnect || !isHealthyAuthSocket) {
+            reconnectAttempt = 0
+            reconnectJob?.cancel()
+            closeCurrentSocketQuietly()
+            ensureConnectedNow()
+        } else if (existingSock != null) {
+            val reauthed = sendAuthAndRoomJoin(existingSock, cleanUid, activeUsername)
+            if (reauthed) {
                 scope.launch {
                     flushOutboxNow()
                     requestBackendSync(cleanUid)
                 }
+            } else {
+                invalidateDeadSocket(existingSock)
+                ensureConnectedNow()
             }
         }
     }
 
-    fun detachSession() {
+    fun detachSession(clearUserOutbox: Boolean = false) {
         val previousUid = activeUserId
+        sessionGeneration.incrementAndGet()
         isDetached = true
         activeUserId = ""
         activeUsername = ""
+        reconnectAttempt = 0
         reconnectJob?.cancel()
+        reconnectJob = null
         closeCurrentSocketQuietly()
-        if (previousUid.isNotBlank()) {
+        if (clearUserOutbox && previousUid.isNotBlank()) {
             scope.launch {
                 runCatching { outboxStore.clearForUser(previousUid) }
             }
         }
-        _connectionState.value = if (_activeSocketUrl.value.isNotBlank()) {
-            if (networkOnline) WsConnectionState.CONNECTING else WsConnectionState.OFFLINE
-        } else {
-            WsConnectionState.LOCAL_SYNC
+        _connectionState.value = when {
+            !networkOnline -> WsConnectionState.OFFLINE
+            _activeSocketUrl.value.isNotBlank() -> WsConnectionState.CONNECTING
+            else -> WsConnectionState.LOCAL_SYNC
         }
     }
 
-    private fun sendAuthAndRoomJoin(uid: String, handle: String) {
-        if (uid.isBlank()) return
+    private fun sendAuthAndRoomJoin(sock: WebSocket, uid: String, handle: String): Boolean {
+        if (uid.isBlank()) return false
+        val cleanHandle = handle.trim().removePrefix("@").lowercase()
+        val roomList = buildList {
+            add("user_$uid")
+            if (cleanHandle.isNotBlank() && cleanHandle != uid.lowercase()) {
+                add("user_$cleanHandle")
+            }
+            add("global")
+            add("broadcast")
+        }
+        val personalRooms = buildList {
+            add("user_$uid")
+            if (cleanHandle.isNotBlank() && cleanHandle != uid.lowercase()) {
+                add("user_$cleanHandle")
+            }
+        }
         val authEnv = WsEnvelope(
             type = WsEventType.AUTH_RESUME,
             userId = uid,
             payload = JSONObject().apply {
                 put("userId", uid)
-                put("username", handle)
+                if (cleanHandle.isNotBlank()) put("username", cleanHandle)
                 put("action", "auth")
                 put("event", "auth")
                 put("token", uid)
                 put("room", "user_$uid")
-                put("rooms", JSONArray(listOf("user_$uid", "user_$handle", "global", "broadcast")))
+                put("rooms", JSONArray(roomList))
             }
         )
-        sendImmediateEnvelope(authEnv)
+        val authOk = runCatching { sock.send(authEnv.toJsonString()) }.getOrDefault(false)
+        if (!authOk) return false
+
         val joinEnv = WsEnvelope(
             type = "join_room",
             userId = uid,
             payload = JSONObject().apply {
                 put("room", "user_$uid")
-                put("username", handle)
-                put("rooms", JSONArray(listOf("user_$uid", "user_$handle")))
+                if (cleanHandle.isNotBlank()) put("username", cleanHandle)
+                put("rooms", JSONArray(personalRooms))
             }
         )
-        sendImmediateEnvelope(joinEnv)
+        return runCatching { sock.send(joinEnv.toJsonString()) }.getOrDefault(false)
     }
 
     fun updateEndpoint(rawUrl: String) {
         val clean = sanitizeSocketUrl(rawUrl)
         if (clean == _activeSocketUrl.value) return
         _activeSocketUrl.value = clean
+        sessionGeneration.incrementAndGet()
         reconnectAttempt = 0
         reconnectJob?.cancel()
+        reconnectJob = null
         closeCurrentSocketQuietly()
         if (clean.isBlank()) {
             _connectionState.value = if (networkOnline) WsConnectionState.LOCAL_SYNC else WsConnectionState.OFFLINE
-        } else {
+            if (!isDetached && activeUserId.isNotBlank()) {
+                scope.launch { flushOutboxNow() }
+            }
+        } else if (!isDetached && activeUserId.isNotBlank()) {
             ensureConnectedNow()
+        } else {
+            _connectionState.value = if (networkOnline) WsConnectionState.CONNECTING else WsConnectionState.OFFLINE
         }
     }
 
@@ -221,8 +276,8 @@ class NeonWebSocketManager private constructor(
         }
         if (_activeSocketUrl.value.isBlank()) {
             _connectionState.value = WsConnectionState.LOCAL_SYNC
-            scope.launch {
-                _incomingEvents.emit(
+            if (!isDetached && activeUserId.isNotBlank()) {
+                emitIncomingImmediately(
                     WsEnvelope(
                         type = WsEventType.SYNC_REQUEST,
                         userId = activeUserId
@@ -231,32 +286,41 @@ class NeonWebSocketManager private constructor(
             }
             return
         }
-        reconnectAttempt = 0
-        ensureConnectedNow()
+        if (!isDetached && activeUserId.isNotBlank()) {
+            reconnectAttempt = 0
+            ensureConnectedNow()
+        }
     }
 
     fun requestBackendSync(userId: String = activeUserId) {
         val uid = userId.trim().ifBlank { activeUserId }
-        if (uid.isBlank()) return
+        if (uid.isBlank() || isDetached) return
         val env = WsEnvelope(
             type = WsEventType.SYNC_REQUEST,
             userId = uid,
             payload = JSONObject().apply {
                 put("userId", uid)
-                put("username", activeUsername)
+                if (activeUsername.isNotBlank()) put("username", activeUsername)
                 put("requestedAtMs", System.currentTimeMillis())
             }
         )
-        if (_activeSocketUrl.value.isNotBlank() && currentSocket != null) {
-            sendImmediateEnvelope(env)
+        if (_activeSocketUrl.value.isNotBlank()) {
+            val sock = currentSocket
+            if (sock != null && authenticatedSocket === sock) {
+                if (!sendImmediateEnvelope(sock, env)) {
+                    invalidateDeadSocket(sock)
+                    ensureConnectedNow()
+                }
+            }
         } else {
-            scope.launch { _incomingEvents.emit(env) }
+            emitIncomingImmediately(env)
         }
     }
 
     /**
-     * Sends an operation over the active WebSocket immediately if connected, or persists it
-     * inside [WebSocketOutboxStore] so it replays automatically once connected.
+     * Sends an operation over the active authenticated WebSocket immediately if connected,
+     * or persists it inside [WebSocketOutboxStore] so it replays automatically once connected
+     * and authenticated.
      */
     suspend fun sendOrQueue(
         eventType: String,
@@ -274,20 +338,32 @@ class NeonWebSocketManager private constructor(
             featureKey = featureKey
         )
         if (url.isBlank()) {
-            // Local real-time bus mode: always broadcast to internal listeners, and queue if offline
+            // Local real-time bus mode: emit directly to active collectors, or queue if offline
             if (!networkOnline && isQueueableOfflineEvent(eventType)) {
                 outboxStore.enqueue(op)
                 return false
             }
-            scope.launch {
-                _incomingEvents.emit(op.toEnvelope())
+            _incomingEvents.emit(op.toEnvelope())
+            return true
+        }
+
+        if (isDetached || activeUserId.isBlank()) {
+            if (isQueueableOfflineEvent(eventType) && userId.isNotBlank()) {
+                outboxStore.enqueue(op)
             }
-            return true
+            return false
         }
+
         val sock = currentSocket
-        if (networkOnline && sock != null && sendImmediateEnvelope(op.toEnvelope())) {
-            return true
+        val isReadySocket = networkOnline && sock != null && authenticatedSocket === sock
+        if (isReadySocket) {
+            if (sendImmediateEnvelope(sock!!, op.toEnvelope())) {
+                return true
+            }
+            // Socket was half-open/dead; clear it and trigger immediate reconnect below.
+            invalidateDeadSocket(sock)
         }
+
         if (isQueueableOfflineEvent(eventType)) {
             outboxStore.enqueue(op)
         }
@@ -329,16 +405,33 @@ class NeonWebSocketManager private constructor(
         _incomingEvents.emit(envelope)
     }
 
+    private fun operationBelongsToActiveSession(
+        op: QueuedWsOperation,
+        uid: String,
+        handle: String
+    ): Boolean {
+        val normOpUid = op.userId.trim().removePrefix("@").lowercase()
+        val normUid = uid.trim().removePrefix("@").lowercase()
+        val normHandle = handle.trim().removePrefix("@").lowercase()
+        if (normOpUid.isBlank()) return false
+        return normOpUid == normUid || (normHandle.isNotBlank() && normOpUid == normHandle)
+    }
+
     suspend fun flushOutboxNow(): Int {
         val targetUid = activeUserId
-        if (targetUid.isBlank()) return 0
+        val targetHandle = activeUsername
+        if (isDetached || targetUid.isBlank()) return 0
         if (!networkOnline) return 0
         val url = _activeSocketUrl.value
         if (url.isBlank()) {
             return drainMutex.withLock {
+                if (isDetached || activeUserId != targetUid) return@withLock 0
                 var flushed = 0
-                val pending = outboxStore.snapshot().filter { it.userId == targetUid }
+                val pending = outboxStore.snapshot().filter {
+                    operationBelongsToActiveSession(it, targetUid, targetHandle)
+                }
                 for (op in pending) {
+                    if (isDetached || activeUserId != targetUid) break
                     _incomingEvents.emit(op.toEnvelope())
                     outboxStore.removeById(op.id)
                     flushed++
@@ -346,18 +439,26 @@ class NeonWebSocketManager private constructor(
                 flushed
             }
         }
-        val sock = currentSocket ?: return 0
+        val initialSock = currentSocket
+        if (initialSock == null || authenticatedSocket !== initialSock) return 0
         return drainMutex.withLock {
+            if (isDetached || activeUserId != targetUid) return@withLock 0
             var flushed = 0
-            val pending = outboxStore.snapshot().filter { it.userId == targetUid }
+            val pending = outboxStore.snapshot().filter {
+                operationBelongsToActiveSession(it, targetUid, targetHandle)
+            }
             for (op in pending) {
-                val activeSock = currentSocket ?: break
-                val sent = runCatching { activeSock.send(op.toEnvelope().toJsonString()) }.getOrDefault(false)
+                if (isDetached || activeUserId != targetUid) break
+                val activeSock = currentSocket
+                if (activeSock == null || authenticatedSocket !== activeSock) break
+                val sent = sendImmediateEnvelope(activeSock, op.toEnvelope())
                 if (sent) {
                     outboxStore.removeById(op.id)
                     flushed++
                 } else {
                     outboxStore.incrementRetryOrDrop(op.id)
+                    invalidateDeadSocket(activeSock)
+                    ensureConnectedNow()
                     break
                 }
             }
@@ -369,7 +470,7 @@ class NeonWebSocketManager private constructor(
         val url = _activeSocketUrl.value
         if (url.isBlank()) return networkObserver.currentStatus().isConnected
         if (!networkObserver.currentStatus().isConnected) return false
-        if (currentSocket == null) {
+        if (!isDetached && activeUserId.isNotBlank() && (currentSocket == null || authenticatedSocket !== currentSocket)) {
             ensureConnectedNow()
         }
         return currentSocket != null || networkObserver.currentStatus().isConnected
@@ -385,9 +486,20 @@ class NeonWebSocketManager private constructor(
             _connectionState.value = WsConnectionState.OFFLINE
             return
         }
+        if (isDetached || activeUserId.isBlank()) {
+            return
+        }
+        val expectedGen = sessionGeneration.get()
         scope.launch {
             socketMutex.withLock {
-                if (currentSocket != null || !networkOnline) return@withLock
+                if (currentSocket != null ||
+                    !networkOnline ||
+                    isDetached ||
+                    activeUserId.isBlank() ||
+                    sessionGeneration.get() != expectedGen
+                ) {
+                    return@withLock
+                }
                 val targetUrl = _activeSocketUrl.value
                 if (targetUrl.isBlank()) return@withLock
                 _connectionState.value = if (reconnectAttempt == 0) {
@@ -395,6 +507,7 @@ class NeonWebSocketManager private constructor(
                 } else {
                     WsConnectionState.RECONNECTING
                 }
+                authenticatedSocket = null
                 val request = Request.Builder()
                     .url(targetUrl)
                     .build()
@@ -403,14 +516,30 @@ class NeonWebSocketManager private constructor(
         }
     }
 
-    private fun sendImmediateEnvelope(envelope: WsEnvelope): Boolean {
-        val sock = currentSocket ?: return false
+    private fun emitIncomingImmediately(envelope: WsEnvelope) {
+        if (!_incomingEvents.tryEmit(envelope)) {
+            scope.launch { _incomingEvents.emit(envelope) }
+        }
+    }
+
+    private fun sendImmediateEnvelope(sock: WebSocket, envelope: WsEnvelope): Boolean {
         return runCatching { sock.send(envelope.toJsonString()) }.getOrDefault(false)
+    }
+
+    private fun invalidateDeadSocket(sock: WebSocket) {
+        if (currentSocket === sock) {
+            currentSocket = null
+        }
+        if (authenticatedSocket === sock) {
+            authenticatedSocket = null
+        }
+        runCatching { sock.cancel() }
     }
 
     private fun closeCurrentSocketQuietly() {
         val sock = currentSocket
         currentSocket = null
+        authenticatedSocket = null
         runCatching { sock?.close(1000, "Session reset") }
     }
 
@@ -431,13 +560,20 @@ class NeonWebSocketManager private constructor(
             _connectionState.value = WsConnectionState.OFFLINE
             return
         }
+        val expectedGen = sessionGeneration.get()
         reconnectJob?.cancel()
         val attempt = reconnectAttempt++
         val delayMs = min(MAX_RECONNECT_BACKOFF_MS, BASE_RECONNECT_BACKOFF_MS shl attempt.coerceAtMost(5))
         _connectionState.value = WsConnectionState.RECONNECTING
         reconnectJob = scope.launch {
             delay(delayMs)
-            if (!isDetached && activeUserId.isNotBlank() && networkOnline && currentSocket == null && _activeSocketUrl.value.isNotBlank()) {
+            if (!isDetached &&
+                activeUserId.isNotBlank() &&
+                networkOnline &&
+                currentSocket == null &&
+                _activeSocketUrl.value.isNotBlank() &&
+                sessionGeneration.get() == expectedGen
+            ) {
                 ensureConnectedNow()
             }
         }
@@ -445,54 +581,81 @@ class NeonWebSocketManager private constructor(
 
     private val socketListener = object : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
+            val uid = activeUserId
+            val handle = activeUsername
+            if (currentSocket !== webSocket || isDetached || uid.isBlank()) {
+                runCatching { webSocket.close(1000, "Stale session") }
+                return
+            }
             reconnectAttempt = 0
+            val authSent = sendAuthAndRoomJoin(webSocket, uid, handle)
+            if (!authSent) {
+                invalidateDeadSocket(webSocket)
+                scheduleReconnect()
+                return
+            }
+            authenticatedSocket = webSocket
             _connectionState.value = WsConnectionState.CONNECTED
             scope.launch {
-                val uid = activeUserId
-                val handle = activeUsername
-                if (uid.isNotBlank() && !isDetached) {
-                    sendAuthAndRoomJoin(uid, handle)
+                if (currentSocket === webSocket && !isDetached && activeUserId == uid) {
+                    flushOutboxNow()
                 }
-                flushOutboxNow()
-                if (uid.isNotBlank() && !isDetached) {
+                if (currentSocket === webSocket && !isDetached && activeUserId == uid) {
                     requestBackendSync(uid)
                 }
             }
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
+            if (currentSocket !== webSocket || isDetached || activeUserId.isBlank()) return
             val envelope = WsEnvelope.fromJsonString(text) ?: return
-            scope.launch {
-                _incomingEvents.emit(envelope)
-            }
+            emitIncomingImmediately(envelope)
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
             runCatching { webSocket.close(1000, null) }
             if (currentSocket === webSocket) {
                 currentSocket = null
+                if (authenticatedSocket === webSocket) {
+                    authenticatedSocket = null
+                }
+                scheduleReconnect()
             }
-            scheduleReconnect()
         }
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
             if (currentSocket === webSocket) {
                 currentSocket = null
+                if (authenticatedSocket === webSocket) {
+                    authenticatedSocket = null
+                }
+                scheduleReconnect()
             }
-            scheduleReconnect()
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
             Log.w(TAG, "WebSocket failure: ${t.message}")
             if (currentSocket === webSocket) {
                 currentSocket = null
+                if (authenticatedSocket === webSocket) {
+                    authenticatedSocket = null
+                }
+                scheduleReconnect()
             }
-            scheduleReconnect()
         }
     }
 
     private fun isQueueableOfflineEvent(eventType: String): Boolean {
-        return eventType != WsEventType.TYPING_STATUS && eventType != WsEventType.USER_PRESENCE
+        return eventType != WsEventType.TYPING_STATUS &&
+            eventType != WsEventType.USER_PRESENCE &&
+            eventType != WsEventType.CALL_INVITE &&
+            eventType != WsEventType.CALL_OFFER &&
+            eventType != WsEventType.CALL_ANSWER &&
+            eventType != WsEventType.CALL_ICE_CANDIDATE &&
+            eventType != WsEventType.CALL_REJECT &&
+            eventType != WsEventType.CALL_BUSY &&
+            eventType != WsEventType.CALL_END &&
+            eventType != WsEventType.CALL_MEDIA_STATE
     }
 
     companion object {
@@ -511,6 +674,18 @@ class NeonWebSocketManager private constructor(
                     networkObserver = NetworkConnectivityObserver(context.applicationContext)
                 ).also { instance = it }
             }
+        }
+
+        internal fun createForTesting(
+            context: Context,
+            networkObserver: NetworkConnectivityObserver,
+            outboxFileName: String
+        ): NeonWebSocketManager {
+            return NeonWebSocketManager(
+                context = context.applicationContext,
+                networkObserver = networkObserver,
+                outboxFileName = outboxFileName
+            )
         }
 
         fun sanitizeSocketUrl(raw: String?): String {

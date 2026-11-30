@@ -164,6 +164,10 @@ data class ChatThread(
     val reportedBy: List<String> = emptyList(),
     val lastMessageReceiptStatus: String = "sent",
     val lastMessageId: String = "",
+    val hasCallHistory: Boolean = false,
+    val lastCallDirection: String = "",
+    val lastCallTimeLabel: String = "",
+    val lastCallAtSec: Long = 0L,
     val createdAt: CloudTimestamp? = null,
     val updatedAt: CloudTimestamp? = null
 ) {
