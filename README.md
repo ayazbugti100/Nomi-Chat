@@ -2,12 +2,12 @@
 
 Fast, modern, and encrypted Jetpack Compose communication app with real-time WebSocket transport, full WebRTC live voice & video calling, compressed photo & video sharing, voice notes, and unified single-thread messaging.
 
-## 📥 Direct APK Download
+## 📥 Direct APK Download (v2.0 Latest Build)
 
-Download the ready-to-install Android APK directly:
+Download the latest version 2.0 Android APK directly:
 
-- **Direct APK Binary:** [**Download NeonChat.apk (58 MB)**](./download/NeonChat.apk?raw=1)
-- **Web Download Portal:** [**Open Download Page (index.html)**](./download/index.html)
+- **Neon Chat APK (v2.0):** [**Download NeonChat.apk**](./download/NeonChat.apk?raw=1) (~59 MB)
+- **Join / Unified APK (v2.0):** [**Download Join.apk**](./download/Join.apk?raw=1) (~59 MB)
 
 ---
 
