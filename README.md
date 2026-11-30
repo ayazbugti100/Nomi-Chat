@@ -2,12 +2,9 @@
 
 Fast, modern, and encrypted Jetpack Compose communication app with real-time WebSocket transport, full WebRTC live voice & video calling, compressed photo & video sharing, voice notes, and unified single-thread messaging.
 
-## 📥 Direct APK Download (v2.0 Latest Build)
+## Direct APK Download (v2.0)
 
-Download the latest version 2.0 Android APK directly:
-
-- **Neon Chat APK (v2.0):** [**Download NeonChat.apk**](./download/NeonChat.apk?raw=1) (~59 MB)
-- **Join / Unified APK (v2.0):** [**Download Join.apk**](./download/Join.apk?raw=1) (~59 MB)
+- [Download NeonChat.apk](./Neon%20Chat/NeonChat.apk?raw=1) (~57 MB)
 
 ---
 
@@ -32,11 +29,3 @@ Download the latest version 2.0 Android APK directly:
 
 5. **Custom Adaptive App Icon**
    - Stylized dark forest green rounded-square icon with layered white chat bubbles, interior dots, and "Neon" typography formatted for circular safe zones.
-
----
-
-## 🚀 GitHub Repository & Releases
-
-- **Download Directory:** The compiled binary is stored at [`download/NeonChat.apk`](./download/NeonChat.apk?raw=1) with browser installation page at [`download/index.html`](./download/index.html).
-- **Automated CI/CD:** Push triggers [`.github/workflows/build-apk.yml`](./.github/workflows/build-apk.yml) which executes `gradle :app:exportApkToDownload` and publishes release artifacts.
-- **Exporting to GitHub:** In Google AI Studio, use the **Settings menu** (or GitHub sync icon) in the header to push this project directly to your GitHub repository.

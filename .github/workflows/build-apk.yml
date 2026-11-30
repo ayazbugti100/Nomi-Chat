@@ -42,14 +42,14 @@ jobs:
         with:
           gradle-version: "9.3.1"
 
-      - name: Build APK into download folder
+      - name: Build APK into Neon Chat folder
         run: gradle :app:exportApkToDownload --no-daemon
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: NeonChat-APK
-          path: download/NeonChat.apk
+          path: "Neon Chat/NeonChat.apk"
           if-no-files-found: error
 
       - name: Publish APK to GitHub Releases (latest)
@@ -57,5 +57,5 @@ jobs:
         with:
           tag_name: latest
           name: Latest Neon Chat APK
-          files: download/NeonChat.apk
+          files: "Neon Chat/NeonChat.apk"
           make_latest: true
