@@ -5,13 +5,11 @@ import android.util.Log
 import com.example.R
 import com.example.data.model.ProfileChatViewRecord
 import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.auth.ktx.auth
+import com.google.firebase.firestore.DocumentSnapshot.ServerTimestampBehavior
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreSettings
 import com.google.firebase.firestore.Query
-import com.google.firebase.firestore.ServerTimestampBehavior
-import com.google.firebase.ktx.Firebase
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
@@ -21,24 +19,31 @@ import java.util.UUID
 private const val TAG = "FirestoreViewTracker"
 
 class FirestoreViewTrackerRepository(
-    private val context: Context,
-    private val auth: FirebaseAuth = Firebase.auth
+    private val context: Context
 ) {
-    private val dbId: String = try {
-        context.getString(R.string.firestore_database_id)
-    } catch (_: Exception) {
-        "ai-studio-android-nomichat-c179c243-5000-4f9b-91a8-e4e3c0ffa23a"
+    private val auth: FirebaseAuth? by lazy {
+        runCatching { FirebaseAuth.getInstance() }.getOrNull()
     }
 
-    private val firestore: FirebaseFirestore by lazy {
-        FirebaseFirestore.getInstance(dbId).apply {
-            firestoreSettings = FirebaseFirestoreSettings.Builder()
-                .setPersistenceEnabled(true)
-                .build()
+    private val dbId: String by lazy {
+        try {
+            context.getString(R.string.firestore_database_id)
+        } catch (_: Exception) {
+            "ai-studio-android-nomichat-c179c243-5000-4f9b-91a8-e4e3c0ffa23a"
         }
     }
 
-    val currentAuthUid: String? get() = auth.currentUser?.uid
+    private val firestore: FirebaseFirestore? by lazy {
+        runCatching {
+            FirebaseFirestore.getInstance(dbId).apply {
+                firestoreSettings = FirebaseFirestoreSettings.Builder()
+                    .setPersistenceEnabled(true)
+                    .build()
+            }
+        }.getOrNull()
+    }
+
+    val currentAuthUid: String? get() = auth?.currentUser?.uid
 
     suspend fun publishPublicHandle(
         userId: String,
@@ -49,8 +54,9 @@ class FirestoreViewTrackerRepository(
         val uid = currentAuthUid ?: return
         val cleanHandle = username.trim().lowercase().removePrefix("@")
         if (cleanHandle.isBlank()) return
+        val fs = firestore ?: return
         runCatching {
-            val docRef = firestore.collection("public_handles").document(cleanHandle)
+            val docRef = fs.collection("public_handles").document(cleanHandle)
             val data = mapOf(
                 "authUid" to uid,
                 "userId" to userId,
@@ -69,8 +75,9 @@ class FirestoreViewTrackerRepository(
     suspend fun resolvePublicHandle(username: String): Map<String, Any>? {
         val cleanHandle = username.trim().lowercase().removePrefix("@")
         if (cleanHandle.isBlank()) return null
+        val fs = firestore ?: return null
         return runCatching {
-            val snap = firestore.collection("public_handles").document(cleanHandle).get().await()
+            val snap = fs.collection("public_handles").document(cleanHandle).get().await()
             snap.data
         }.getOrNull()
     }
@@ -85,15 +92,16 @@ class FirestoreViewTrackerRepository(
     ) {
         val viewerAuthUid = currentAuthUid ?: return
         if (ownerAuthUid.isBlank() || ownerAuthUid == viewerAuthUid) return
+        val fs = firestore ?: return
 
         runCatching {
-            val viewRef = firestore
+            val viewRef = fs
                 .collection("users")
                 .document(ownerAuthUid)
                 .collection("profile_chat_views")
                 .document(viewerAuthUid)
 
-            firestore.runTransaction { transaction ->
+            fs.runTransaction { transaction ->
                 val snapshot = transaction.get(viewRef)
                 val viewedPhoto = viewType == "profile_picture" || viewType == "both"
                 val openedChat = viewType == "chat_open" || viewType == "both"
@@ -153,7 +161,14 @@ class FirestoreViewTrackerRepository(
             return@callbackFlow
         }
 
-        val queryRef = firestore
+        val fs = firestore
+        if (fs == null) {
+            trySend(emptyList())
+            close()
+            return@callbackFlow
+        }
+
+        val queryRef = fs
             .collection("users")
             .document(ownerAuthUid)
             .collection("profile_chat_views")
@@ -185,10 +200,11 @@ class FirestoreViewTrackerRepository(
 
     suspend fun markAllViewsSeen(ownerAuthUid: String, viewerUids: List<String>) {
         if (ownerAuthUid.isBlank() || viewerUids.isEmpty()) return
+        val fs = firestore ?: return
         runCatching {
-            val batch = firestore.batch()
+            val batch = fs.batch()
             for (vUid in viewerUids) {
-                val docRef = firestore
+                val docRef = fs
                     .collection("users")
                     .document(ownerAuthUid)
                     .collection("profile_chat_views")

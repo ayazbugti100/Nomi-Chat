@@ -73,7 +73,7 @@ private fun JSONObject.optNullableCleanString(key: String): String? {
     return raw.takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
 }
 
-class LocalAuthStore(context: Context) {
+class LocalAuthStore(val context: Context) {
     companion object {
         private val sharedMutex = Mutex()
         private val sharedChangeTick = MutableStateFlow(0L)

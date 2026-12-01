@@ -66,27 +66,66 @@ class NomiChatRepository(
         sessionUsername = sessionUsername
     )
 
-    val currentAuthUid: String? get() = viewTrackerRepo.currentAuthUid
+    constructor(
+        store: LocalAuthStore,
+        wsManager: NeonWebSocketManager,
+        sessionUserId: String? = null,
+        sessionUsername: String? = null
+    ) : this(
+        context = store.context.applicationContext,
+        store = store,
+        wsManager = wsManager,
+        sessionUserId = sessionUserId,
+        sessionUsername = sessionUsername
+    )
 
-    fun observeViewers(authUid: String): Flow<List<ProfileChatViewRecord>> =
+    override val currentAuthUid: String? get() = viewTrackerRepo.currentAuthUid
+
+    override fun observeViewers(authUid: String): Flow<List<ProfileChatViewRecord>> =
         viewTrackerRepo.observeViewers(authUid)
 
-    suspend fun recordViewEvent(
+    override suspend fun recordViewEvent(
         ownerAuthUid: String,
         viewerUserId: String,
         viewerName: String,
         viewerUsername: String,
         viewerPhotoData: String?,
         viewType: String
-    ) = viewTrackerRepo.recordViewEvent(ownerAuthUid, viewerUserId, viewerName, viewerUsername, viewerPhotoData, viewType)
+    ) {
+        viewTrackerRepo.recordViewEvent(ownerAuthUid, viewerUserId, viewerName, viewerUsername, viewerPhotoData, viewType)
+        if (ownerAuthUid.isNotBlank()) {
+            wsManager.sendOrQueue(
+                eventType = WsEventType.PROFILE_CHAT_VIEW,
+                userId = viewerUserId,
+                payload = JSONObject().apply {
+                    put("ownerAuthUid", ownerAuthUid)
+                    put("viewerUserId", viewerUserId)
+                    put("viewerName", viewerName)
+                    put("viewerUsername", viewerUsername)
+                    put("viewType", viewType)
+                }
+            )
+        }
+    }
 
-    suspend fun markAllViewsSeen(ownerAuthUid: String, viewerUids: List<String>) =
+    override suspend fun markAllViewsSeen(ownerAuthUid: String, viewerUids: List<String>) {
         viewTrackerRepo.markAllViewsSeen(ownerAuthUid, viewerUids)
+        if (ownerAuthUid.isNotBlank() && viewerUids.isNotEmpty()) {
+            wsManager.sendOrQueue(
+                eventType = WsEventType.PROFILE_CHAT_VIEW_SEEN,
+                userId = ownerAuthUid,
+                payload = JSONObject().apply {
+                    put("ownerAuthUid", ownerAuthUid)
+                    put("viewerUids", JSONArray(viewerUids))
+                }
+            )
+        }
+    }
 
-    suspend fun publishPublicHandle(userId: String, username: String, displayName: String, photoData: String?) =
+    override suspend fun publishPublicHandle(userId: String, username: String, displayName: String, photoData: String?) =
         viewTrackerRepo.publishPublicHandle(userId, username, displayName, photoData)
 
-    suspend fun resolveUserByQrPayload(payload: String): DirectoryLookupResult? {
+    override suspend fun resolveUserByQrPayload(payload: String): DirectoryLookupResult? {
         val cleanPayload = payload.trim()
         val username = when {
             cleanPayload.startsWith("nomichat://user") -> {

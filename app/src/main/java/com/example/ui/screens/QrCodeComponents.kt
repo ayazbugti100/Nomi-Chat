@@ -40,9 +40,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.CameraAlt
-import androidx.compose.material.icons.filled.QrCode
-import androidx.compose.material.icons.filled.QrCodeScanner
-import androidx.compose.material.icons.filled.SaveAlt
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -314,7 +312,7 @@ fun QrCodeProfileScreen(
                         .height(50.dp)
                         .testTag("qr_action_scan_button")
                 ) {
-                    Icon(imageVector = Icons.Default.QrCodeScanner, contentDescription = null, tint = Color.White)
+                    Icon(imageVector = Icons.Default.CameraAlt, contentDescription = null, tint = Color.White)
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("Scan", fontWeight = FontWeight.Bold, color = Color.White)
                 }
@@ -340,7 +338,7 @@ fun QrCodeProfileScreen(
                         .height(50.dp)
                         .testTag("qr_action_save_button")
                 ) {
-                    Icon(imageVector = Icons.Default.SaveAlt, contentDescription = null, tint = EmeraldDark)
+                    Icon(imageVector = Icons.Default.Check, contentDescription = null, tint = EmeraldDark)
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("Save", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onBackground)
                 }
@@ -351,7 +349,9 @@ fun QrCodeProfileScreen(
 
 @Composable
 private fun borderStrokeForTheme(): androidx.compose.foundation.BorderStroke? {
-    return if (MaterialTheme.colorScheme.surface.luminance() < 0.5f) {
+    val surface = MaterialTheme.colorScheme.surface
+    val isDark = (surface.red * 0.299f + surface.green * 0.587f + surface.blue * 0.114f) < 0.5f
+    return if (isDark) {
         androidx.compose.foundation.BorderStroke(1.dp, Color.White.copy(alpha = 0.12f))
     } else {
         null

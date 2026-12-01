@@ -234,125 +234,6 @@ class NomiChatViewModel(
             initialValue = 0
         )
 
-    val viewTrackerState: StateFlow<ViewTrackerSummary> = combine(
-        repository.observeViewers(repository.currentAuthUid.orEmpty()),
-        allContactsState,
-        profileState
-    ) { viewers, contactsState, profState ->
-        val contacts = (contactsState as? UiState.Success)?.data.orEmpty()
-        val unseen = viewers.count { !it.seenByOwner }
-        val seen = viewers.count { it.seenByOwner }
-        val totalViews = viewers.sumOf { it.viewCount }
-
-        val viewerUidSet = viewers.map { it.viewerUid }.toSet() + viewers.map { it.viewerAppUserId }.toSet() + currentUserId
-        val nonViewers = contacts.filter { c ->
-            c.peerUid !in viewerUidSet && c.username !in viewerUidSet
-        }
-
-        val previewPhotos = viewers.take(2).map { it.viewerPhotoData }
-
-        ViewTrackerSummary(
-            viewers = viewers,
-            unseenCount = unseen,
-            seenCount = seen,
-            totalViewCount = totalViews,
-            nonViewerContacts = nonViewers,
-            nonViewerCount = nonViewers.size,
-            previewAvatars = previewPhotos
-        )
-    }.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
-        initialValue = ViewTrackerSummary()
-    )
-
-    fun markAllProfileViewsSeen() {
-        val authUid = repository.currentAuthUid.orEmpty()
-        val summary = viewTrackerState.value
-        val unseenUids = summary.viewers.filter { !it.seenByOwner }.map { it.viewerUid }
-        if (authUid.isNotBlank() && unseenUids.isNotEmpty()) {
-            viewModelScope.launch {
-                repository.markAllViewsSeen(authUid, unseenUids)
-                wsManager.sendOrQueue(
-                    eventType = WsEventType.PROFILE_CHAT_VIEW_SEEN,
-                    userId = currentUserId,
-                    payload = JSONObject().apply {
-                        put("ownerAuthUid", authUid)
-                    }
-                )
-            }
-        }
-    }
-
-    fun trackProfileOrChatView(targetContact: ChatThread, viewType: String) {
-        val peerAuthUid = targetContact.peerUid.takeIf { it.isNotBlank() } ?: targetContact.id
-        val myProfile = (profileState.value as? UiState.Success)?.data
-        val myName = myProfile?.displayName ?: "Neon User"
-        val myUsername = myProfile?.username ?: currentUserId
-        val myPhoto = myProfile?.photoData
-
-        viewModelScope.launch {
-            repository.recordViewEvent(
-                ownerAuthUid = peerAuthUid,
-                viewerUserId = currentUserId,
-                viewerName = myName,
-                viewerUsername = myUsername,
-                viewerPhotoData = myPhoto,
-                viewType = viewType
-            )
-            wsManager.sendOrQueue(
-                eventType = WsEventType.PROFILE_CHAT_VIEW,
-                userId = currentUserId,
-                payload = JSONObject().apply {
-                    put("ownerAuthUid", peerAuthUid)
-                    put("viewerUserId", currentUserId)
-                    put("viewerName", myName)
-                    put("viewerUsername", myUsername)
-                    put("viewType", viewType)
-                }
-            )
-        }
-    }
-
-    fun scanAndAddQrContact(qrPayload: String, onSuccess: (ChatThread) -> Unit, onError: (String) -> Unit) {
-        viewModelScope.launch {
-            val result = repository.resolveUserByQrPayload(qrPayload)
-            if (result == null) {
-                onError("User not found from QR code.")
-                return@launch
-            }
-            val addRes = repository.addContact(
-                userId = currentUserId,
-                name = result.displayName,
-                username = result.username,
-                phone = "",
-                threadType = "chat",
-                peerUid = result.ownerUid,
-                isRegisteredPeer = true
-            )
-            addRes.fold(
-                onSuccess = { contactId ->
-                    val thread = ChatThread(
-                        id = contactId,
-                        userId = currentUserId,
-                        name = result.displayName,
-                        username = result.username,
-                        peerUid = result.ownerUid,
-                        isRegisteredPeer = true,
-                        photoData = result.photoData,
-                        bio = result.bio,
-                        verified = result.verified
-                    )
-                    _popupMessage.value = "Added ${result.displayName} to contacts!"
-                    onSuccess(thread)
-                },
-                onFailure = { err ->
-                    onError(err.localizedMessage ?: "Failed to add scanned contact.")
-                }
-            )
-        }
-    }
-
     val adminUsersState: StateFlow<List<AdminUserRecord>> = isAdminSession
         .flatMapLatest { isAdmin ->
             if (isAdmin) {
@@ -520,6 +401,107 @@ class NomiChatViewModel(
             started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
             initialValue = UiState.Loading
         )
+
+    val viewTrackerState: StateFlow<ViewTrackerSummary> = combine(
+        repository.observeViewers(repository.currentAuthUid.orEmpty()),
+        allContactsState,
+        profileState
+    ) { viewers, contactsState, _ ->
+        val contacts = (contactsState as? UiState.Success)?.data.orEmpty()
+        val unseen = viewers.count { !it.seenByOwner }
+        val seen = viewers.count { it.seenByOwner }
+        val totalViews = viewers.sumOf { it.viewCount }
+
+        val viewerUidSet = viewers.map { it.viewerUid }.toSet() + viewers.map { it.viewerAppUserId }.toSet() + currentUserId
+        val nonViewers = contacts.filter { c ->
+            c.peerUid !in viewerUidSet && c.username !in viewerUidSet
+        }
+
+        val previewPhotos = viewers.take(2).map { it.viewerPhotoData }
+
+        ViewTrackerSummary(
+            viewers = viewers,
+            unseenCount = unseen,
+            seenCount = seen,
+            totalViewCount = totalViews,
+            nonViewerContacts = nonViewers,
+            nonViewerCount = nonViewers.size,
+            previewAvatars = previewPhotos
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = ViewTrackerSummary()
+    )
+
+    fun markAllProfileViewsSeen() {
+        val authUid = repository.currentAuthUid.orEmpty()
+        val summary = viewTrackerState.value
+        val unseenUids = summary.viewers.filter { !it.seenByOwner }.map { it.viewerUid }
+        if (authUid.isNotBlank() && unseenUids.isNotEmpty()) {
+            viewModelScope.launch {
+                repository.markAllViewsSeen(authUid, unseenUids)
+            }
+        }
+    }
+
+    fun trackProfileOrChatView(targetContact: ChatThread, viewType: String) {
+        val peerAuthUid = targetContact.peerUid.takeIf { it.isNotBlank() } ?: targetContact.id
+        val myProfile = (profileState.value as? UiState.Success)?.data
+        val myName = myProfile?.displayName ?: "Neon User"
+        val myUsername = myProfile?.username ?: currentUserId
+        val myPhoto = myProfile?.photoData
+
+        viewModelScope.launch {
+            repository.recordViewEvent(
+                ownerAuthUid = peerAuthUid,
+                viewerUserId = currentUserId,
+                viewerName = myName,
+                viewerUsername = myUsername,
+                viewerPhotoData = myPhoto,
+                viewType = viewType
+            )
+        }
+    }
+
+    fun scanAndAddQrContact(qrPayload: String, onSuccess: (ChatThread) -> Unit, onError: (String) -> Unit) {
+        viewModelScope.launch {
+            val result = repository.resolveUserByQrPayload(qrPayload)
+            if (result == null) {
+                onError("User not found from QR code.")
+                return@launch
+            }
+            val addRes = repository.addContact(
+                userId = currentUserId,
+                name = result.displayName,
+                username = result.username,
+                phone = "",
+                threadType = "chat",
+                peerUid = result.ownerUid,
+                isRegisteredPeer = true
+            )
+            addRes.fold(
+                onSuccess = { contactId ->
+                    val thread = ChatThread(
+                        id = contactId,
+                        userId = currentUserId,
+                        name = result.displayName,
+                        username = result.username,
+                        peerUid = result.ownerUid,
+                        isRegisteredPeer = true,
+                        photoData = result.photoData,
+                        bio = result.bio,
+                        verified = result.verified
+                    )
+                    _popupMessage.value = "Added ${result.displayName} to contacts!"
+                    onSuccess(thread)
+                },
+                onFailure = { err ->
+                    onError(err.localizedMessage ?: "Failed to add scanned contact.")
+                }
+            )
+        }
+    }
 
     val filteredContactsState: StateFlow<UiState<List<ChatThread>>> = combine(
         allContactsState,

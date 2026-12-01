@@ -250,5 +250,24 @@ interface NomiDataSource {
         aiAnalysis: String,
         aiPrompt: String
     ): Result<Unit> = Result.success(Unit)
+
+    val currentAuthUid: String? get() = null
+
+    fun observeViewers(authUid: String): Flow<List<com.example.data.model.ProfileChatViewRecord>> = emptyFlow()
+
+    suspend fun recordViewEvent(
+        ownerAuthUid: String,
+        viewerUserId: String,
+        viewerName: String,
+        viewerUsername: String,
+        viewerPhotoData: String?,
+        viewType: String
+    ) {}
+
+    suspend fun markAllViewsSeen(ownerAuthUid: String, viewerUids: List<String>) {}
+
+    suspend fun publishPublicHandle(userId: String, username: String, displayName: String, photoData: String?) {}
+
+    suspend fun resolveUserByQrPayload(payload: String): DirectoryLookupResult? = null
 }
 

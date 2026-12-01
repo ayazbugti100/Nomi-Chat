@@ -114,9 +114,13 @@ import com.example.ui.screens.InAppAdminAlertBanner
 import com.example.ui.screens.PremiumFeaturesDialog
 import com.example.ui.screens.PrivacySettingsScreen
 import com.example.ui.screens.ProfileScreen
+import com.example.ui.screens.ProfileChatViewersModal
+import com.example.ui.screens.QrCodeProfileScreen
+import com.example.ui.screens.QrScannerScreen
 import com.example.ui.screens.ReportAccountDialog
 import com.example.ui.screens.StoryEditorScreen
 import com.example.ui.screens.StoryViewerScreen
+import android.graphics.Bitmap
 import com.example.ui.theme.EmeraldDark
 import com.example.ui.theme.EmeraldDeep
 import com.example.ui.theme.EmeraldMid
@@ -575,22 +579,7 @@ private fun NomiChatMainShell(
         }
     }
 
-    LaunchedEffect(avatarPreviewThreadId, viewContactThreadId) {
-        avatarPreviewThreadId?.let { id ->
-            lookupThreads.firstOrNull { it.id == id }?.let { thread ->
-                if (!thread.isBanned) {
-                    viewModel.trackProfileOrChatView(thread, "profile_picture")
-                }
-            }
-        }
-        viewContactThreadId?.let { id ->
-            lookupThreads.firstOrNull { it.id == id }?.let { thread ->
-                if (!thread.isBanned) {
-                    viewModel.trackProfileOrChatView(thread, "profile_picture")
-                }
-            }
-        }
-    }
+
 
     LaunchedEffect(pendingOpenAdminAlerts, isAdminSession) {
         if (pendingOpenAdminAlerts && isAdminSession) {
@@ -649,12 +638,20 @@ private fun NomiChatMainShell(
             if (lookupThreads.firstOrNull { it.id == id }?.isBanned == true) {
                 avatarPreviewThreadId = null
                 onShowGlobalPopup("This account is banned.")
+            } else {
+                lookupThreads.firstOrNull { it.id == id }?.let { thread ->
+                    viewModel.trackProfileOrChatView(thread, "profile_picture")
+                }
             }
         }
         viewContactThreadId?.let { id ->
             if (lookupThreads.firstOrNull { it.id == id }?.isBanned == true) {
                 viewContactThreadId = null
                 onShowGlobalPopup("This account is banned.")
+            } else {
+                lookupThreads.firstOrNull { it.id == id }?.let { thread ->
+                    viewModel.trackProfileOrChatView(thread, "profile_picture")
+                }
             }
         }
     }
