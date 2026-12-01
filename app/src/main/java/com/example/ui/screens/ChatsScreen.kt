@@ -140,6 +140,8 @@ fun ChatsScreen(
     isAdminSession: Boolean = false,
     pendingModerationCount: Int = 0,
     onOpenAdminModeration: () -> Unit = {},
+    viewTrackerSummary: ViewTrackerSummary = ViewTrackerSummary(),
+    onOpenViewersModal: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val myUserId = profile?.userId.orEmpty()
@@ -234,6 +236,11 @@ fun ChatsScreen(
                                         }
                                     }
                                 }
+                            } else {
+                                ProfileViewersHeaderIndicator(
+                                    summary = viewTrackerSummary,
+                                    onClick = onOpenViewersModal
+                                )
                             }
                             IconButton(
                                 onClick = onToggleSearch,

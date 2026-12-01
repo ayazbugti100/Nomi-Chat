@@ -1,0 +1,69 @@
+{
+  "entities": {
+    "PublicHandle": {
+      "title": "Public Handle Directory Entry",
+      "description": "Maps a normalized @username handle to the user's Firebase Auth UID and public avatar/display name without exposing email, phone, or DOB.",
+      "type": "object",
+      "properties": {
+        "authUid": { "type": "string" },
+        "userId": { "type": "string" },
+        "handle": { "type": "string" },
+        "displayName": { "type": "string" },
+        "photoData": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["authUid", "userId", "handle", "displayName", "photoData", "createdAt", "updatedAt"]
+    },
+    "ProfileChatView": {
+      "title": "Profile & Chat View Event Record",
+      "description": "Tracks a peer's profile picture view or chat open event for an owner, including seen/unseen state and view count.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string" },
+        "viewerUid": { "type": "string" },
+        "viewerAppUserId": { "type": "string" },
+        "viewerName": { "type": "string" },
+        "viewerUsername": { "type": "string" },
+        "viewerPhotoData": { "type": "string" },
+        "viewType": { "type": "string", "enum": ["profile_picture", "chat_open", "both"] },
+        "viewedProfilePicture": { "type": "boolean" },
+        "openedChat": { "type": "boolean" },
+        "seenByOwner": { "type": "boolean" },
+        "viewCount": { "type": "integer" },
+        "viewedAtMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerUid",
+        "viewerUid",
+        "viewerAppUserId",
+        "viewerName",
+        "viewerUsername",
+        "viewerPhotoData",
+        "viewType",
+        "viewedProfilePicture",
+        "openedChat",
+        "seenByOwner",
+        "viewCount",
+        "viewedAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "auth": {
+    "providers": ["google.com"]
+  },
+  "firestore": {
+    "/public_handles/{handle}": {
+      "schema": { "$ref": "#/entities/PublicHandle" },
+      "description": "Single-document handle lookup to resolve @username -> authUid. Listing is disabled to prevent scraping."
+    },
+    "/users/{ownerUid}/profile_chat_views/{viewerUid}": {
+      "schema": { "$ref": "#/entities/ProfileChatView" },
+      "description": "Per-owner profile picture and chat open viewer events keyed by viewer Firebase Auth UID."
+    }
+  }
+}

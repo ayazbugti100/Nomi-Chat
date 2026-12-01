@@ -563,7 +563,34 @@ private fun NomiChatMainShell(
     var viewContactThreadId by remember { mutableStateOf<String?>(null) }
     var renameThreadId by remember { mutableStateOf<String?>(null) }
     var reportThreadId by remember { mutableStateOf<String?>(null) }
+    val viewTrackerSummary by viewModel.viewTrackerState.collectAsStateWithLifecycle()
+    var isViewersModalOpen by remember { mutableStateOf(false) }
+    var isQrCodeOpen by remember { mutableStateOf(false) }
+    var isQrScannerOpen by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(isViewersModalOpen) {
+        if (isViewersModalOpen) {
+            viewModel.markAllProfileViewsSeen()
+        }
+    }
+
+    LaunchedEffect(avatarPreviewThreadId, viewContactThreadId) {
+        avatarPreviewThreadId?.let { id ->
+            lookupThreads.firstOrNull { it.id == id }?.let { thread ->
+                if (!thread.isBanned) {
+                    viewModel.trackProfileOrChatView(thread, "profile_picture")
+                }
+            }
+        }
+        viewContactThreadId?.let { id ->
+            lookupThreads.firstOrNull { it.id == id }?.let { thread ->
+                if (!thread.isBanned) {
+                    viewModel.trackProfileOrChatView(thread, "profile_picture")
+                }
+            }
+        }
+    }
 
     LaunchedEffect(pendingOpenAdminAlerts, isAdminSession) {
         if (pendingOpenAdminAlerts && isAdminSession) {
@@ -901,6 +928,7 @@ private fun NomiChatMainShell(
                         isAdminSession = isAdminSession,
                         pendingModerationCount = pendingModerationCount,
                         onOpenAdminModeration = { if (isAdminSession) isAdminPanelOpen = true },
+                        onOpenQrCode = { isQrCodeOpen = true },
                         onConnectGoogleSyncClick = {
                             if (!networkStatus.isConnected) {
                                 onShowGlobalPopup("Connect to Wi-Fi or mobile data to enable Cloud Sync.")
@@ -1017,7 +1045,9 @@ private fun NomiChatMainShell(
                         onRefresh = viewModel::refreshAllData,
                         isAdminSession = isAdminSession,
                         pendingModerationCount = pendingModerationCount,
-                        onOpenAdminModeration = { if (isAdminSession) isAdminPanelOpen = true }
+                        onOpenAdminModeration = { if (isAdminSession) isAdminPanelOpen = true },
+                        viewTrackerSummary = viewTrackerSummary,
+                        onOpenViewersModal = { isViewersModalOpen = true }
                     )
                 }
             }
@@ -1351,6 +1381,67 @@ private fun NomiChatMainShell(
             onSave = { newName ->
                 viewModel.renameChat(thread, newName)
                 renameThreadId = null
+            }
+        )
+    }
+
+    if (isViewersModalOpen) {
+        ProfileChatViewersModal(
+            summary = viewTrackerSummary,
+            onDismiss = { isViewersModalOpen = false },
+            onOpenContactChat = { cid ->
+                isViewersModalOpen = false
+                viewModel.openConversation(cid)
+            }
+        )
+    }
+
+    if (isQrCodeOpen) {
+        QrCodeProfileScreen(
+            profile = profile,
+            onBack = { isQrCodeOpen = false },
+            onOpenScanner = {
+                isQrCodeOpen = false
+                isQrScannerOpen = true
+            },
+            onShareQr = { payload ->
+                val sendIntent = android.content.Intent().apply {
+                    action = android.content.Intent.ACTION_SEND
+                    putExtra(android.content.Intent.EXTRA_TEXT, "Add me on Neon Chat! Scan my QR code or use payload: $payload")
+                    type = "text/plain"
+                }
+                val shareIntent = android.content.Intent.createChooser(sendIntent, "Share Neon Chat QR")
+                context.startActivity(shareIntent)
+            },
+            onSaveQr = { bitmap ->
+                runCatching {
+                    val cachePath = java.io.File(context.cacheDir, "images")
+                    cachePath.mkdirs()
+                    val stream = java.io.FileOutputStream(java.io.File(cachePath, "neon_qr.png"))
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)
+                    stream.close()
+                    onShowGlobalPopup("QR code saved to cache successfully!")
+                }.onFailure {
+                    onShowGlobalPopup("Failed to save QR code.")
+                }
+            }
+        )
+    }
+
+    if (isQrScannerOpen) {
+        QrScannerScreen(
+            onBack = { isQrScannerOpen = false },
+            onScannedResult = { payload ->
+                isQrScannerOpen = false
+                viewModel.scanAndAddQrContact(
+                    qrPayload = payload,
+                    onSuccess = { thread ->
+                        viewModel.openConversation(thread.id)
+                    },
+                    onError = { err ->
+                        onShowGlobalPopup(err)
+                    }
+                )
             }
         )
     }

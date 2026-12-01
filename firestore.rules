@@ -1,0 +1,117 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(ownerUid) {
+      return isSignedIn() && request.auth.uid == ownerUid;
+    }
+
+    function isValidPublicHandle(data, handle) {
+      return data.keys().hasAll(['authUid', 'userId', 'handle', 'displayName', 'photoData', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['authUid', 'userId', 'handle', 'displayName', 'photoData', 'createdAt', 'updatedAt'])
+        && data.authUid is string && data.authUid == request.auth.uid
+        && data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128
+        && data.handle is string && data.handle == handle && data.handle.size() >= 1 && data.handle.size() <= 60
+        && data.displayName is string && data.displayName.size() <= 80
+        && data.photoData is string && data.photoData.size() <= 150000
+        && data.createdAt is timestamp && data.createdAt <= request.time
+        && data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function hasValidViewFields(data, ownerUid, viewerUid) {
+      return data.ownerUid is string && data.ownerUid == ownerUid && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
+        && data.viewerUid is string && data.viewerUid == viewerUid && data.viewerUid.size() >= 1 && data.viewerUid.size() <= 128
+        && data.viewerAppUserId is string && data.viewerAppUserId.size() >= 1 && data.viewerAppUserId.size() <= 128
+        && data.viewerName is string && data.viewerName.size() >= 1 && data.viewerName.size() <= 80
+        && data.viewerUsername is string && data.viewerUsername.size() >= 1 && data.viewerUsername.size() <= 60
+        && data.viewerPhotoData is string && data.viewerPhotoData.size() <= 150000
+        && data.viewType is string && data.viewType in ['profile_picture', 'chat_open', 'both']
+        && data.viewedProfilePicture is bool
+        && data.openedChat is bool
+        && (data.viewedProfilePicture || data.openedChat)
+        && data.seenByOwner is bool
+        && data.viewCount is int && data.viewCount >= 1
+        && data.viewedAtMs is int && data.viewedAtMs > 0
+        && data.createdAt is timestamp && data.createdAt <= request.time
+        && data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidProfileChatViewCreate(data, ownerUid, viewerUid) {
+      return data.keys().hasAll([
+          'ownerUid', 'viewerUid', 'viewerAppUserId', 'viewerName', 'viewerUsername',
+          'viewerPhotoData', 'viewType', 'viewedProfilePicture', 'openedChat',
+          'seenByOwner', 'viewCount', 'viewedAtMs', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid', 'viewerUid', 'viewerAppUserId', 'viewerName', 'viewerUsername',
+          'viewerPhotoData', 'viewType', 'viewedProfilePicture', 'openedChat',
+          'seenByOwner', 'viewCount', 'viewedAtMs', 'createdAt', 'updatedAt'
+        ])
+        && hasValidViewFields(data, ownerUid, viewerUid)
+        && data.seenByOwner == false
+        && data.viewCount == 1;
+    }
+
+    function isValidProfileChatViewViewerUpdate(newData, oldData, ownerUid, viewerUid) {
+      return newData.diff(oldData).affectedKeys().hasOnly([
+          'viewerAppUserId', 'viewerName', 'viewerUsername', 'viewerPhotoData',
+          'viewType', 'viewedProfilePicture', 'openedChat',
+          'seenByOwner', 'viewCount', 'viewedAtMs', 'updatedAt'
+        ])
+        && hasValidViewFields(newData, ownerUid, viewerUid)
+        && newData.ownerUid == oldData.ownerUid
+        && newData.viewerUid == oldData.viewerUid
+        && newData.createdAt == oldData.createdAt
+        && newData.seenByOwner == false
+        && newData.viewCount == oldData.viewCount + 1;
+    }
+
+    function isValidProfileChatViewOwnerMarkSeen(newData, oldData, ownerUid) {
+      return newData.diff(oldData).affectedKeys().hasOnly(['seenByOwner', 'updatedAt'])
+        && newData.seenByOwner is bool && newData.seenByOwner == true
+        && newData.ownerUid == oldData.ownerUid && newData.ownerUid == ownerUid
+        && newData.viewerUid == oldData.viewerUid
+        && newData.createdAt == oldData.createdAt
+        && newData.updatedAt is timestamp && newData.updatedAt <= request.time;
+    }
+
+    match /public_handles/{handle} {
+      allow get: if isSignedIn();
+      allow list: if false;
+      allow create: if isSignedIn() && isValidPublicHandle(request.resource.data, handle);
+      allow update: if isSignedIn()
+        && resource.data.authUid == request.auth.uid
+        && request.resource.data.createdAt == resource.data.createdAt
+        && isValidPublicHandle(request.resource.data, handle);
+      allow delete: if isSignedIn() && resource.data.authUid == request.auth.uid;
+    }
+
+    match /users/{ownerUid}/profile_chat_views/{viewerUid} {
+      allow get: if isSignedIn() && (request.auth.uid == ownerUid || request.auth.uid == viewerUid);
+      allow list: if isOwner(ownerUid);
+      allow create: if isSignedIn()
+        && request.auth.uid == viewerUid
+        && viewerUid != ownerUid
+        && isValidProfileChatViewCreate(request.resource.data, ownerUid, viewerUid);
+      allow update: if isSignedIn() && (
+        (
+          request.auth.uid == viewerUid
+          && viewerUid != ownerUid
+          && isValidProfileChatViewViewerUpdate(request.resource.data, resource.data, ownerUid, viewerUid)
+        ) || (
+          request.auth.uid == ownerUid
+          && isValidProfileChatViewOwnerMarkSeen(request.resource.data, resource.data, ownerUid)
+        )
+      );
+      allow delete: if isOwner(ownerUid);
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -28,6 +28,8 @@ object WsEventType {
     const val PRIVACY_UPDATE = "privacy_update"
     const val SETTINGS_SYNC = "settings_sync"
     const val PASSWORD_CHANGE = "password_change"
+    const val PROFILE_CHAT_VIEW = "profile_chat_view"
+    const val PROFILE_CHAT_VIEW_SEEN = "profile_chat_view_seen"
 
     const val CONTACT_ADD = "contact_add"
     const val CHAT_STATE_UPDATE = "chat_state_update"

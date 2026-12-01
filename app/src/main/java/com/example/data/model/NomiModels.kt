@@ -277,6 +277,34 @@ data class StoryViewRecord(
     val updatedAt: CloudTimestamp? = null
 )
 
+@Keep
+data class ProfileChatViewRecord(
+    val id: String = "",
+    val ownerUid: String = "",
+    val viewerUid: String = "",
+    val viewerAppUserId: String = "",
+    val viewerName: String = "",
+    val viewerUsername: String = "",
+    val viewerPhotoData: String? = null,
+    val viewType: String = "profile_picture",
+    val viewedProfilePicture: Boolean = false,
+    val openedChat: Boolean = false,
+    val seenByOwner: Boolean = false,
+    val viewCount: Long = 1L,
+    val viewedAtMs: Long = 0L,
+    val updatedAt: CloudTimestamp? = null
+)
+
+data class ViewTrackerSummary(
+    val viewers: List<ProfileChatViewRecord> = emptyList(),
+    val unseenCount: Int = 0,
+    val seenCount: Int = 0,
+    val totalViewCount: Long = 0L,
+    val nonViewerContacts: List<ChatThread> = emptyList(),
+    val nonViewerCount: Int = 0,
+    val previewAvatars: List<String?> = emptyList()
+)
+
 data class StoryStickerOverlay(
     val id: String,
     val text: String,

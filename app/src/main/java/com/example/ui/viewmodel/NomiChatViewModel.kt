@@ -25,6 +25,8 @@ import com.example.data.model.STORY_DURATION_MS
 import com.example.data.model.StoryFontStyle
 import com.example.data.model.StoryItem
 import com.example.data.model.StoryViewRecord
+import com.example.data.model.ProfileChatViewRecord
+import com.example.data.model.ViewTrackerSummary
 import com.example.data.model.ThemeMode
 import com.example.data.model.UiState
 import com.example.data.model.UserProfile
@@ -50,6 +52,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
@@ -231,6 +234,125 @@ class NomiChatViewModel(
             initialValue = 0
         )
 
+    val viewTrackerState: StateFlow<ViewTrackerSummary> = combine(
+        repository.observeViewers(repository.currentAuthUid.orEmpty()),
+        allContactsState,
+        profileState
+    ) { viewers, contactsState, profState ->
+        val contacts = (contactsState as? UiState.Success)?.data.orEmpty()
+        val unseen = viewers.count { !it.seenByOwner }
+        val seen = viewers.count { it.seenByOwner }
+        val totalViews = viewers.sumOf { it.viewCount }
+
+        val viewerUidSet = viewers.map { it.viewerUid }.toSet() + viewers.map { it.viewerAppUserId }.toSet() + currentUserId
+        val nonViewers = contacts.filter { c ->
+            c.peerUid !in viewerUidSet && c.username !in viewerUidSet
+        }
+
+        val previewPhotos = viewers.take(2).map { it.viewerPhotoData }
+
+        ViewTrackerSummary(
+            viewers = viewers,
+            unseenCount = unseen,
+            seenCount = seen,
+            totalViewCount = totalViews,
+            nonViewerContacts = nonViewers,
+            nonViewerCount = nonViewers.size,
+            previewAvatars = previewPhotos
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = ViewTrackerSummary()
+    )
+
+    fun markAllProfileViewsSeen() {
+        val authUid = repository.currentAuthUid.orEmpty()
+        val summary = viewTrackerState.value
+        val unseenUids = summary.viewers.filter { !it.seenByOwner }.map { it.viewerUid }
+        if (authUid.isNotBlank() && unseenUids.isNotEmpty()) {
+            viewModelScope.launch {
+                repository.markAllViewsSeen(authUid, unseenUids)
+                wsManager.sendOrQueue(
+                    eventType = WsEventType.PROFILE_CHAT_VIEW_SEEN,
+                    userId = currentUserId,
+                    payload = JSONObject().apply {
+                        put("ownerAuthUid", authUid)
+                    }
+                )
+            }
+        }
+    }
+
+    fun trackProfileOrChatView(targetContact: ChatThread, viewType: String) {
+        val peerAuthUid = targetContact.peerUid.takeIf { it.isNotBlank() } ?: targetContact.id
+        val myProfile = (profileState.value as? UiState.Success)?.data
+        val myName = myProfile?.displayName ?: "Neon User"
+        val myUsername = myProfile?.username ?: currentUserId
+        val myPhoto = myProfile?.photoData
+
+        viewModelScope.launch {
+            repository.recordViewEvent(
+                ownerAuthUid = peerAuthUid,
+                viewerUserId = currentUserId,
+                viewerName = myName,
+                viewerUsername = myUsername,
+                viewerPhotoData = myPhoto,
+                viewType = viewType
+            )
+            wsManager.sendOrQueue(
+                eventType = WsEventType.PROFILE_CHAT_VIEW,
+                userId = currentUserId,
+                payload = JSONObject().apply {
+                    put("ownerAuthUid", peerAuthUid)
+                    put("viewerUserId", currentUserId)
+                    put("viewerName", myName)
+                    put("viewerUsername", myUsername)
+                    put("viewType", viewType)
+                }
+            )
+        }
+    }
+
+    fun scanAndAddQrContact(qrPayload: String, onSuccess: (ChatThread) -> Unit, onError: (String) -> Unit) {
+        viewModelScope.launch {
+            val result = repository.resolveUserByQrPayload(qrPayload)
+            if (result == null) {
+                onError("User not found from QR code.")
+                return@launch
+            }
+            val addRes = repository.addContact(
+                userId = currentUserId,
+                name = result.displayName,
+                username = result.username,
+                phone = "",
+                threadType = "chat",
+                peerUid = result.ownerUid,
+                isRegisteredPeer = true
+            )
+            addRes.fold(
+                onSuccess = { contactId ->
+                    val thread = ChatThread(
+                        id = contactId,
+                        userId = currentUserId,
+                        name = result.displayName,
+                        username = result.username,
+                        peerUid = result.ownerUid,
+                        isRegisteredPeer = true,
+                        photoData = result.photoData,
+                        bio = result.bio,
+                        verified = result.verified
+                    )
+                    _popupMessage.value = "Added ${result.displayName} to contacts!"
+                    onSuccess(thread)
+                },
+                onFailure = { err ->
+                    onError(err.localizedMessage ?: "Failed to add scanned contact.")
+                }
+            )
+        }
+    }
+
     val adminUsersState: StateFlow<List<AdminUserRecord>> = isAdminSession
         .flatMapLatest { isAdmin ->
             if (isAdmin) {
@@ -275,6 +397,8 @@ class NomiChatViewModel(
 
     private val _activeContactId = MutableStateFlow<String?>(null)
     val activeContactId: StateFlow<String?> = _activeContactId.asStateFlow()
+
+    private val _activePeerKey = MutableStateFlow<String?>(null)
 
     private val _isContactTyping = MutableStateFlow(false)
     val isContactTyping: StateFlow<Boolean> = _isContactTyping.asStateFlow()
@@ -485,10 +609,18 @@ class NomiChatViewModel(
 
     val activeContact: StateFlow<ChatThread?> = combine(
         allContactsState,
-        _activeContactId
-    ) { state, activeId ->
+        _activeContactId,
+        _activePeerKey
+    ) { state, activeId, peerKey ->
         if (state is UiState.Success && activeId != null) {
-            state.data.firstOrNull { it.id == activeId }?.takeIf { !it.isBanned }
+            val resolved = state.data.firstOrNull { it.id == activeId }
+                ?: peerKey?.let { key ->
+                    state.data.firstOrNull { thread ->
+                        (thread.peerUid.isNotBlank() && thread.peerUid == key) ||
+                            (thread.username.isNotBlank() && thread.username.equals(key, ignoreCase = true))
+                    }
+                }
+            resolved?.takeIf { !it.isBanned }
         } else null
     }.stateIn(
         scope = viewModelScope,
@@ -496,7 +628,13 @@ class NomiChatViewModel(
         initialValue = null
     )
 
-    val activeMessagesState: StateFlow<UiState<List<ChatMessage>>> = _activeContactId
+    val activeMessagesState: StateFlow<UiState<List<ChatMessage>>> = combine(
+        activeContact.map { it?.id },
+        _activeContactId
+    ) { resolvedId, rawId ->
+        resolvedId ?: rawId
+    }
+        .distinctUntilChanged()
         .flatMapLatest { contactId ->
             if (contactId.isNullOrBlank()) {
                 flowOf(UiState.Success(emptyList()))
@@ -614,6 +752,8 @@ class NomiChatViewModel(
                         lastMarkedReadSignature = signature
                         repository.markThreadRead(currentUserId, contact.id)
                     }
+                } else {
+                    lastMarkedReadSignature = null
                 }
             }
         }
@@ -628,6 +768,7 @@ class NomiChatViewModel(
             }.collect { openThread ->
                 if (openThread != null && openThread.isBanned) {
                     _activeContactId.value = null
+                    _activePeerKey.value = null
                     _isContactTyping.value = false
                     _replyingToMessage.value = null
                     _quickSuggestions.value = emptyList()
@@ -671,11 +812,14 @@ class NomiChatViewModel(
         _inAppAdminBanner.value = null
     }
 
-    private fun startIncomingSyncLoop() {
+    private fun startIncomingSyncLoop(forceRestart: Boolean = false) {
         if (isLoggedOut) return
+        if (!forceRestart && incomingSyncJob?.isActive == true) return
         incomingSyncJob?.cancel()
         incomingSyncJob = viewModelScope.launch {
-            repository.startIncomingSync(currentUserId) { _activeContactId.value }
+            repository.startIncomingSync(currentUserId) {
+                if (isAppInForeground) activeContact.value?.id ?: _activeContactId.value else null
+            }
         }
     }
 
@@ -802,31 +946,12 @@ class NomiChatViewModel(
         }
     }
 
-    private fun showOfflinePopup() {
-        _popupMessage.value = NetworkConnectivityObserver.NO_INTERNET_POPUP_MESSAGE
-    }
-
-    private fun isTransportCurrentlyOffline(): Boolean {
-        val status = networkObserver?.currentStatus() ?: networkStatus.value
-        return !status.isConnected
-    }
-
     fun reconnectCloudSync() {
         if (isLoggedOut) return
         viewModelScope.launch {
-            if (isTransportCurrentlyOffline()) {
-                showOfflinePopup()
-                return@launch
-            }
-            val reachable = (networkObserver == null || networkObserver.verifyInternetAccess()) &&
-                repository.verifyActiveBackendConnection()
-            if (!reachable) {
-                showOfflinePopup()
-                return@launch
-            }
             repository.onNetworkReconnected()
             ensureInitialSetup()
-            startIncomingSyncLoop()
+            startIncomingSyncLoop(forceRestart = false)
             val label = networkObserver?.currentStatus()?.transportLabel ?: networkStatus.value.transportLabel
             _snackbarMessage.value = "WebSocket sync active ($label)"
         }
@@ -918,7 +1043,12 @@ class NomiChatViewModel(
             _popupMessage.value = "Chat is locked. Tap 'Unlock chat' to open."
             return
         }
+        if (target != null) {
+            trackProfileOrChatView(target, "chat_open")
+        }
         lastMarkedReadSignature = null
+        _activePeerKey.value = target?.peerUid?.takeIf { it.isNotBlank() }
+            ?: target?.username?.takeIf { it.isNotBlank() }
         _activeContactId.value = contactId
         _quickSuggestions.value = emptyList()
         lastSuggestedMessageId = null
@@ -931,6 +1061,7 @@ class NomiChatViewModel(
     fun closeConversation() {
         val prevId = _activeContactId.value
         _activeContactId.value = null
+        _activePeerKey.value = null
         _isContactTyping.value = false
         _quickSuggestions.value = emptyList()
         lastSuggestedMessageId = null
@@ -948,6 +1079,7 @@ class NomiChatViewModel(
                 .onSuccess {
                     if (nextLocked && _activeContactId.value == thread.id) {
                         _activeContactId.value = null
+                        _activePeerKey.value = null
                     }
                     _popupMessage.value = if (nextLocked) "Chat locked" else "Chat unlocked"
                 }
@@ -977,6 +1109,7 @@ class NomiChatViewModel(
                 .onSuccess {
                     if (nextArchived && _activeContactId.value == thread.id) {
                         _activeContactId.value = null
+                        _activePeerKey.value = null
                     }
                     _popupMessage.value = if (nextArchived) "Chat moved to Archived" else "Chat unarchived"
                 }
@@ -1009,6 +1142,7 @@ class NomiChatViewModel(
                 .onSuccess {
                     if (_activeContactId.value == thread.id) {
                         _activeContactId.value = null
+                        _activePeerKey.value = null
                     }
                     _popupMessage.value = "Chat deleted permanently"
                 }
@@ -1329,10 +1463,6 @@ class NomiChatViewModel(
     }
 
     fun reportContact(contact: ChatThread, reason: String = "Other") {
-        if (isTransportCurrentlyOffline()) {
-            showOfflinePopup()
-            return
-        }
         val myHandle = (profileState.value as? UiState.Success)?.data?.username.orEmpty()
             .ifBlank { currentUserId }
 
@@ -1416,10 +1546,6 @@ class NomiChatViewModel(
         val cleanAppeal = appealText.trim().take(500)
         if (cleanAppeal.isBlank()) {
             _banAppealError.value = "Please explain why your account should be restored."
-            return
-        }
-        if (isTransportCurrentlyOffline()) {
-            _banAppealError.value = NetworkConnectivityObserver.NO_INTERNET_POPUP_MESSAGE
             return
         }
         val profile = (profileState.value as? UiState.Success)?.data

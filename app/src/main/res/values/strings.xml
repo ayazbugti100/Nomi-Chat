@@ -83,6 +83,17 @@
     <string name="call_decline">Decline</string>
     <string name="call_voice_desc">Voice call</string>
     <string name="call_video_desc">Video call</string>
-    <string name="default_web_client_id">neon-chat-client-id.apps.googleusercontent.com</string>
+    <string name="profile_views_title">Profile &amp; Chat Viewers</string>
+    <string name="profile_views_subtitle">See who viewed your profile photo or opened your chat</string>
+    <string name="profile_views_indicator_desc">Profile and chat viewers indicator</string>
+    <string name="profile_views_empty">No viewers recorded yet. Views from contacts appear here in real time.</string>
+    <string name="profile_views_nonviewers_empty">Every contact in your list has viewed your profile or chat.</string>
+    <string name="profile_views_filter_viewers">Viewers</string>
+    <string name="profile_views_filter_nonviewers">Not Viewed</string>
+    <string name="profile_views_label_photo">Viewed Photo</string>
+    <string name="profile_views_label_chat">Opened Chat</string>
+    <string name="profile_views_label_both">Photo &amp; Chat</string>
+    <string name="profile_views_badge_new">New</string>
+    <string name="profile_views_badge_seen">Seen</string>
 </resources>
 

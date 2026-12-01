@@ -19,9 +19,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -360,13 +362,328 @@ class WebSocketSessionAndDeliveryRobolectricTest {
         wsManager.detachSession(clearUserOutbox = true)
     }
 
-    private suspend fun awaitCondition(timeoutMs: Long = 3_000L, predicate: suspend () -> Boolean) {
+    @Test
+    fun `early buffered frames before startIncomingSync attaches are replayed cleanly`() = runBlocking {
+        val offlineObserver = object : NetworkConnectivityObserver(context) {
+            private val offline = NetworkStatus(isConnected = false, transportLabel = "Offline")
+            override fun currentStatus(): NetworkStatus = offline
+            override fun observe(): Flow<NetworkStatus> = flowOf(offline)
+            override suspend fun verifyInternetAccess(): Boolean = false
+        }
+        val wsManager = NeonWebSocketManager.createForTesting(
+            context = context,
+            networkObserver = offlineObserver,
+            outboxFileName = "test_outbox_early_${System.nanoTime()}.json"
+        )
+        wsManager.updateEndpoint(testServer.wsUrl)
+
+        val store = LocalAuthStore(context)
+        val alice = NomiChatRepository.signUpUsernameAccount(
+            store = store,
+            wsManager = wsManager,
+            fullName = "Alice Early",
+            usernameInput = "alice_early",
+            dob = "2000-01-01",
+            password = "password123",
+            rePassword = "password123"
+        ) as NomiChatRepository.UsernameAuthResult.Success
+        store.signUpUser("Bob Early", "bob_early", "2000-01-01", "password123", "password123")
+
+        // Attach socket BEFORE starting startIncomingSync collector
+        wsManager.attachSession(alice.userId, alice.username)
+        awaitCondition(timeoutMs = 5_000L) {
+            wsManager.connectionState.value == WsConnectionState.CONNECTED
+        }
+
+        testServer.broadcastTextToLatestClient(
+            JSONObject().apply {
+                put("id", "early_env_1")
+                put("type", WsEventType.MESSAGE_SEND)
+                put("senderUserId", "bob_remote_early")
+                put("senderUsername", "bob_early")
+                put("senderDisplayName", "Bob Early")
+                put("recipientUserId", alice.userId)
+                put("recipientUsername", "alice_early")
+                put("senderMessageId", "srv_early_1")
+                put("senderContactId", "bob_thread_early")
+                put("text", "Early bird message")
+                put("messageType", "text")
+            }.toString()
+        )
+
+        // Wait until frame hits NeonWebSocketManager pendingSyncEvents
+        delay(200L)
+
+        val repo = NomiChatRepository(store, wsManager, alice.userId, alice.username)
+        val syncJob = launch {
+            repo.startIncomingSync(alice.userId) { null }
+        }
+
+        awaitCondition(timeoutMs = 3_000L) {
+            val contacts = store.observeContacts(alice.userId).first()
+            val thread = contacts.firstOrNull { it.username == "bob_early" } ?: return@awaitCondition false
+            store.observeMessages(alice.userId, thread.id).first().any { it.text == "Early bird message" }
+        }
+
+        syncJob.cancel()
+        wsManager.detachSession(clearUserOutbox = true)
+    }
+
+    @Test
+    fun `open chat sends and displays incoming messages immediately even when networkObserver reports offline`() = runBlocking {
+        val deceptiveOfflineObserver = object : NetworkConnectivityObserver(context) {
+            private val offline = NetworkStatus(isConnected = false, transportLabel = "Offline")
+            override fun currentStatus(): NetworkStatus = offline
+            override fun observe(): Flow<NetworkStatus> = flowOf(offline)
+            override suspend fun verifyInternetAccess(): Boolean = false
+        }
+        val wsManager = NeonWebSocketManager.createForTesting(
+            context = context,
+            networkObserver = deceptiveOfflineObserver,
+            outboxFileName = "test_outbox_openchat_${System.nanoTime()}.json"
+        )
+        wsManager.updateEndpoint(testServer.wsUrl)
+
+        val store = LocalAuthStore(context)
+        val alice = NomiChatRepository.signUpUsernameAccount(
+            store = store,
+            wsManager = wsManager,
+            fullName = "Alice Open",
+            usernameInput = "alice_open",
+            dob = "2000-01-01",
+            password = "password123",
+            rePassword = "password123"
+        ) as NomiChatRepository.UsernameAuthResult.Success
+        store.signUpUser("Bob Open", "bob_open", "2000-01-01", "password123", "password123")
+
+        val repo = NomiChatRepository(store, wsManager, alice.userId, alice.username)
+        val contactId = repo.addContact(alice.userId, "Bob Open", "bob_open", "@bob_open").getOrThrow()
+
+        val prefsRepo = UserPreferencesRepository(context)
+        val vm = NomiChatViewModel(repo, SmartReplyRepository(), prefsRepo, alice.userId, deceptiveOfflineObserver)
+        vm.setAppForeground(true)
+
+        awaitCondition(timeoutMs = 5_000L, label = "ws CONNECTED") {
+            wsManager.connectionState.value == WsConnectionState.CONNECTED
+        }
+
+        vm.openConversation(contactId)
+        val contactCollectorJob = launch {
+            vm.activeContact.collect { }
+        }
+        val collectorJob = launch {
+            vm.activeMessagesState.collect { }
+        }
+        awaitCondition(timeoutMs = 3_000L, label = "activeContact=${vm.activeContact.value?.id} msgs=${vm.activeMessagesState.value}") {
+            vm.activeContact.value?.id == contactId &&
+                vm.activeMessagesState.value is com.example.data.model.UiState.Success
+        }
+
+        // Send while NetworkObserver erroneously says offline -> must NOT block & must update UI immediately
+        val framesBefore = testServer.receivedFrames.size
+        vm.sendMessage("Instant hello")
+
+        awaitCondition(timeoutMs = 3_000L, label = "send Instant hello msgs=${vm.activeMessagesState.value} frames=${testServer.receivedFrames.drop(framesBefore)}") {
+            val state = vm.activeMessagesState.value as? com.example.data.model.UiState.Success
+            state?.data?.any { it.sender == "me" && it.text == "Instant hello" } == true &&
+                testServer.receivedFrames.drop(framesBefore).any {
+                    it.optString("type") == WsEventType.MESSAGE_SEND && it.optString("text") == "Instant hello"
+                }
+        }
+        assertEquals(null, vm.popupMessage.value)
+
+        // Calling reconnectCloudSync when observer reports offline must NOT show offline popup or block sync
+        vm.reconnectCloudSync()
+        delay(100L)
+        assertEquals(null, vm.popupMessage.value)
+
+        val observedWsEvents = CopyOnWriteArrayList<String>()
+        val wsEventProbeJob = launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            wsManager.incomingEvents.collect { env ->
+                observedWsEvents.add("${env.type}:${env.payload.optString("text")}")
+            }
+        }
+        // Push live incoming reply while chat stays open -> must appear immediately and send READ receipt
+        val sentToClients = testServer.broadcastTextToLatestClient(
+            JSONObject().apply {
+                put("id", "live_reply_open_1")
+                put("type", WsEventType.MESSAGE_SEND)
+                put("senderUserId", "bob_uid_open")
+                put("senderUsername", "bob_open")
+                put("senderDisplayName", "Bob Open")
+                put("recipientUserId", alice.userId)
+                put("recipientUsername", "alice_open")
+                put("senderMessageId", "srv_open_reply_1")
+                put("senderContactId", "bob_open_thread")
+                put("text", "Reply while open")
+                put("messageType", "text")
+            }.toString()
+        )
+
+        awaitCondition(
+            timeoutMs = 3_000L,
+            label = "sentClients=$sentToClients ws=${wsManager.connectionState.value} observed=$observedWsEvents storeMsgs=${runCatching { store.observeMessages(alice.userId, contactId).first().map { it.text } }.getOrNull()} vmMsgs=${vm.activeMessagesState.value}"
+        ) {
+            val state = vm.activeMessagesState.value as? com.example.data.model.UiState.Success
+            state?.data?.any { it.sender == "them" && it.text == "Reply while open" } == true &&
+                testServer.receivedFrames.any {
+                    it.optString("type") == WsEventType.MESSAGE_RECEIPT &&
+                        it.optString("messageId") == "srv_open_reply_1" &&
+                        it.optString("receiptStatus") == com.example.data.model.MessageReceiptStatus.READ.key
+                }
+        }
+        wsEventProbeJob.cancel()
+
+        collectorJob.cancel()
+        contactCollectorJob.cancel()
+        vm.prepareImmediateLogout()
+        wsManager.detachSession(clearUserOutbox = true)
+    }
+
+    @Test
+    fun `batch deletes and sync snapshots do not resurrect deleted messages or downgrade receipts`() = runBlocking {
+        val wsManager = NeonWebSocketManager.createForTesting(
+            context = context,
+            networkObserver = onlineObserver,
+            outboxFileName = "test_outbox_race_${System.nanoTime()}.json"
+        )
+        val store = LocalAuthStore(context)
+        val alice = NomiChatRepository.signUpUsernameAccount(
+            store = store,
+            wsManager = wsManager,
+            fullName = "Alice Race",
+            usernameInput = "alice_race",
+            dob = "2000-01-01",
+            password = "password123",
+            rePassword = "password123"
+        ) as NomiChatRepository.UsernameAuthResult.Success
+        store.signUpUser("Bob Race", "bob_race", "2000-01-01", "password123", "password123")
+        val repo = NomiChatRepository(store, wsManager, alice.userId, alice.username)
+        val cid = repo.addContact(alice.userId, "Bob Race", "bob_race", "@bob_race").getOrThrow()
+
+        // Receive two remote messages
+        store.applyIncomingRemoteMessage(
+            JSONObject().apply {
+                put("senderUserId", "bob_uid_r")
+                put("senderUsername", "bob_race")
+                put("recipientUserId", alice.userId)
+                put("senderMessageId", "srv_keep_1")
+                put("senderContactId", "bob_c_r")
+                put("text", "Keep me")
+            },
+            fallbackRecipientUserId = alice.userId
+        )
+        store.applyIncomingRemoteMessage(
+            JSONObject().apply {
+                put("senderUserId", "bob_uid_r")
+                put("senderUsername", "bob_race")
+                put("recipientUserId", alice.userId)
+                put("senderMessageId", "srv_del_2")
+                put("senderContactId", "bob_c_r")
+                put("text", "Delete me")
+            },
+            fallbackRecipientUserId = alice.userId
+        )
+
+        // Batch delete both srv_del_2 and a nonexistent ID
+        store.applyRemoteMessageDelete(
+            JSONObject().apply {
+                put("contactId", cid)
+                put("messageIds", JSONArray(listOf("srv_del_2", "srv_missing_3")))
+            }
+        )
+
+        // Now an older SYNC_SNAPSHOT arrives containing BOTH messages again -> srv_del_2 MUST NOT resurrect!
+        store.applyRemoteFullSyncSnapshot(
+            alice.userId,
+            JSONObject().apply {
+                put(
+                    "messages",
+                    JSONObject().apply {
+                        put(
+                            cid,
+                            JSONArray().apply {
+                                put(JSONObject().apply {
+                                    put("id", "srv_keep_1")
+                                    put("senderMessageId", "srv_keep_1")
+                                    put("sender", "them")
+                                    put("text", "Keep me")
+                                    put("createdAtSec", 100L)
+                                })
+                                put(JSONObject().apply {
+                                    put("id", "srv_del_2")
+                                    put("senderMessageId", "srv_del_2")
+                                    put("sender", "them")
+                                    put("text", "Delete me")
+                                    put("createdAtSec", 200L)
+                                })
+                            }
+                        )
+                    }
+                )
+            }
+        )
+
+        val remaining = store.observeMessages(alice.userId, cid).first()
+        assertEquals(listOf("Keep me"), remaining.map { it.text })
+        wsManager.detachSession(clearUserOutbox = true)
+    }
+
+    @Test
+    fun `typing and presence updates do not trigger redundant observeMessages emissions`() = runBlocking {
+        val wsManager = NeonWebSocketManager.createForTesting(
+            context = context,
+            networkObserver = onlineObserver,
+            outboxFileName = "test_outbox_tick_${System.nanoTime()}.json"
+        )
+        val store = LocalAuthStore(context)
+        val alice = NomiChatRepository.signUpUsernameAccount(
+            store = store,
+            wsManager = wsManager,
+            fullName = "Alice Tick",
+            usernameInput = "alice_tick",
+            dob = "2000-01-01",
+            password = "password123",
+            rePassword = "password123"
+        ) as NomiChatRepository.UsernameAuthResult.Success
+        store.signUpUser("Bob Tick", "bob_tick", "2000-01-01", "password123", "password123")
+        val repo = NomiChatRepository(store, wsManager, alice.userId, alice.username)
+        val cid = repo.addContact(alice.userId, "Bob Tick", "bob_tick", "@bob_tick").getOrThrow()
+        store.sendMessage(alice.userId, cid, "me", "Hello", aiGenerated = false).getOrThrow()
+
+        var messageEmissions = 0
+        val job = launch {
+            store.observeMessages(alice.userId, cid).collect {
+                messageEmissions++
+            }
+        }
+        awaitCondition(timeoutMs = 2_000L) { messageEmissions == 1 }
+
+        // Multiple typing and presence mutations should NOT cause observeMessages to re-emit
+        store.setContactTyping(alice.userId, cid, true).getOrThrow()
+        store.setContactTyping(alice.userId, cid, false).getOrThrow()
+        store.setUserPresence(alice.userId, true)
+        delay(200L)
+        assertEquals(1, messageEmissions)
+
+        // Actual new message MUST trigger emission immediately
+        store.sendMessage(alice.userId, cid, "me", "Second", aiGenerated = false).getOrThrow()
+        awaitCondition(timeoutMs = 2_000L) { messageEmissions == 2 }
+        job.cancel()
+        wsManager.detachSession(clearUserOutbox = true)
+    }
+
+    private suspend fun awaitCondition(
+        timeoutMs: Long = 3_000L,
+        label: String = "",
+        predicate: suspend () -> Boolean
+    ) {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
             if (predicate()) return
             delay(50L)
         }
-        assertTrue("Condition timed out after ${timeoutMs}ms", predicate())
+        assertTrue("Condition timed out after ${timeoutMs}ms ($label)", predicate())
     }
 
     private class EmbeddedWsTestServer {
@@ -394,12 +711,14 @@ class WebSocketSessionAndDeliveryRobolectricTest {
             }
         }
 
-        fun broadcastTextToLatestClient(text: String) {
-            val latest = clients.lastOrNull { !it.socket.isClosed } ?: return
+        fun broadcastTextToLatestClient(text: String): Int {
+            val openClients = clients.filter { !it.socket.isClosed }
+            val latest = openClients.lastOrNull() ?: return 0
             latest.readyLatch.await(2, TimeUnit.SECONDS)
             synchronized(latest.out) {
                 writeTextFrame(latest.out, text)
             }
+            return openClients.size
         }
 
         fun closeAllClientsAbruptly() {

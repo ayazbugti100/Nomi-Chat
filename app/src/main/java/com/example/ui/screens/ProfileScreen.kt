@@ -52,6 +52,7 @@ import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Verified
+import androidx.compose.material.icons.filled.QrCode
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -152,6 +153,7 @@ fun ProfileScreen(
     isAdminSession: Boolean = false,
     pendingModerationCount: Int = 0,
     onOpenAdminModeration: () -> Unit = {},
+    onOpenQrCode: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var isSearchVisible by remember { mutableStateOf(false) }
@@ -496,19 +498,42 @@ fun ProfileScreen(
                                     }
                                 }
 
-                                Text(
-                                    text = if (rawUsername.isNotBlank()) "@$rawUsername" else stringResource(R.string.add_username),
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.onBackground,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .clickable(onClick = onEditUsernameClick)
-                                        .padding(vertical = 2.dp)
-                                        .testTag("profile_header_username")
-                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = if (rawUsername.isNotBlank()) "@$rawUsername" else stringResource(R.string.add_username),
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onBackground,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier
+                                            .weight(1f, fill = false)
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .clickable(onClick = onEditUsernameClick)
+                                            .padding(vertical = 2.dp)
+                                            .testTag("profile_header_username")
+                                    )
+
+                                    IconButton(
+                                        onClick = onOpenQrCode,
+                                        modifier = Modifier
+                                            .size(40.dp)
+                                            .clip(CircleShape)
+                                            .background(MintLight.copy(alpha = 0.8f))
+                                            .testTag("settings_qr_code_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.QrCode,
+                                            contentDescription = "My QR Code",
+                                            tint = EmeraldDark,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                }
 
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,

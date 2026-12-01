@@ -1,0 +1,12 @@
+{
+  "firestore": {
+    "database": "ai-studio-android-nomichat-c179c243-5000-4f9b-91a8-e4e3c0ffa23a",
+    "rules": "firestore.rules"
+  },
+  "emulators": {
+    "firestore": {
+      "port": 8085
+    },
+    "singleProjectMode": true
+  }
+}

@@ -651,7 +651,7 @@ fun ConversationScreen(
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        items(messages.size, key = { idx -> messages[idx].id }) { idx ->
+                        items(messages.size, key = { idx -> messages[idx].id.ifBlank { "idx_$idx" } }) { idx ->
                             val msg = messages[idx]
                             MessageBubble(
                                 msg = msg,
@@ -981,14 +981,10 @@ fun ConversationScreen(
                                 .size(48.dp)
                                 .clip(CircleShape)
                                 .background(if (!isMessagingDisabled) EmeraldVibrant else EmeraldMid.copy(alpha = 0.45f))
-                                .pointerInput(isMessagingDisabled, networkStatus.isConnected) {
+                                .pointerInput(isMessagingDisabled) {
                                     if (isMessagingDisabled) return@pointerInput
                                     detectTapGestures(
                                         onPress = {
-                                            if (!networkStatus.isConnected) {
-                                                onShowNotice(NetworkConnectivityObserver.NO_INTERNET_POPUP_MESSAGE)
-                                                return@detectTapGestures
-                                            }
                                             val hasMicPerm = ContextCompat.checkSelfPermission(
                                                 context,
                                                 Manifest.permission.RECORD_AUDIO
