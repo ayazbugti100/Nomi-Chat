@@ -127,23 +127,30 @@ class NomiChatRepository(
 
     override suspend fun resolveUserByQrPayload(payload: String): DirectoryLookupResult? {
         val cleanPayload = payload.trim()
-        val username = when {
+        var username = ""
+        var uid = ""
+        when {
             cleanPayload.startsWith("nomichat://user") -> {
                 val uri = android.net.Uri.parse(cleanPayload)
-                uri.getQueryParameter("username") ?: uri.getQueryParameter("uid").orEmpty()
+                username = uri.getQueryParameter("username").orEmpty().removePrefix("@").trim()
+                uid = uri.getQueryParameter("uid").orEmpty().trim()
             }
             cleanPayload.contains("username=") -> {
-                cleanPayload.substringAfter("username=").substringBefore("&")
+                username = cleanPayload.substringAfter("username=").substringBefore("&").removePrefix("@").trim()
+                if (cleanPayload.contains("uid=")) {
+                    uid = cleanPayload.substringAfter("uid=").substringBefore("&").trim()
+                }
             }
-            else -> cleanPayload.removePrefix("@")
+            else -> username = cleanPayload.removePrefix("@").trim()
         }
-        if (username.isBlank()) return null
-        val handleData = viewTrackerRepo.resolvePublicHandle(username)
+        val lookupKey = username.ifBlank { uid }
+        if (lookupKey.isBlank()) return null
+        val handleData = if (username.isNotBlank()) viewTrackerRepo.resolvePublicHandle(username) else null
         if (handleData != null) {
             return DirectoryLookupResult(
                 username = handleData["handle"] as? String ?: username,
                 displayName = handleData["displayName"] as? String ?: username,
-                ownerUid = handleData["authUid"] as? String ?: handleData["userId"] as? String ?: "",
+                ownerUid = handleData["authUid"] as? String ?: handleData["userId"] as? String ?: uid,
                 bio = "",
                 photoData = handleData["photoData"] as? String,
                 verified = true,
@@ -151,6 +158,17 @@ class NomiChatRepository(
             )
         }
         return lookupUserByUsername(username).getOrNull()
+            ?: uid.takeIf { it.isNotBlank() }?.let { store.getAccountSnapshot(it) }?.let { snap ->
+                DirectoryLookupResult(
+                    username = snap.username,
+                    displayName = snap.displayName,
+                    ownerUid = snap.userId.ifBlank { uid },
+                    bio = snap.bio,
+                    photoData = snap.photoData,
+                    verified = snap.verified,
+                    accountStatus = snap.accountStatus
+                )
+            }
     }
 
     override val requiresInitialCloudSetup: Boolean = true
@@ -428,6 +446,7 @@ class NomiChatRepository(
             }
             wsManager.attachSession(existing.userId.ifBlank { userId }, existing.username)
             wsManager.requestBackendSync(existing.userId.ifBlank { userId })
+            viewTrackerRepo.publishPublicHandle(existing.userId.ifBlank { userId }, existing.username, existing.displayName, existing.photoData)
             return@runCatching UserSetupOutcome.Allowed
         }
 
@@ -508,6 +527,7 @@ class NomiChatRepository(
     private suspend fun emitProfileSnapshotToWs(userKey: String) {
         val profile = store.getAccountSnapshot(userKey) ?: return
         val uid = profile.userId.ifBlank { userKey }
+        viewTrackerRepo.publishPublicHandle(uid, profile.username, profile.displayName, profile.photoData)
         wsManager.sendOrQueue(
             eventType = WsEventType.PROFILE_UPDATE,
             userId = uid,

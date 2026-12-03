@@ -521,7 +521,7 @@ fun ProfileScreen(
                                     IconButton(
                                         onClick = onOpenQrCode,
                                         modifier = Modifier
-                                            .size(40.dp)
+                                            .size(48.dp)
                                             .clip(CircleShape)
                                             .background(MintLight.copy(alpha = 0.8f))
                                             .testTag("settings_qr_code_button")
@@ -530,7 +530,7 @@ fun ProfileScreen(
                                             imageVector = Icons.Default.QrCode,
                                             contentDescription = "My QR Code",
                                             tint = EmeraldDark,
-                                            modifier = Modifier.size(20.dp)
+                                            modifier = Modifier.size(22.dp)
                                         )
                                     }
                                 }

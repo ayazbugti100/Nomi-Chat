@@ -62,6 +62,9 @@ import com.example.ui.theme.EmeraldMid
 import com.example.ui.theme.EmeraldVibrant
 import com.example.ui.theme.ErrorRed
 import com.example.ui.theme.MintLight
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun ProfileViewersHeaderIndicator(
@@ -74,17 +77,18 @@ fun ProfileViewersHeaderIndicator(
 
     Row(
         modifier = modifier
+            .height(48.dp)
             .clip(RoundedCornerShape(20.dp))
             .background(Color.White.copy(alpha = 0.20f))
             .clickable(onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 6.dp)
+            .padding(horizontal = 10.dp, vertical = 6.dp)
             .testTag("profile_views_header_button"),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         // Two overlapping circular avatar bubbles
         Box(
-            modifier = Modifier.size(28.dp),
+            modifier = Modifier.size(width = 36.dp, height = 26.dp),
             contentAlignment = Alignment.CenterStart
         ) {
             val firstPhoto = avatars.getOrNull(0)
@@ -105,7 +109,7 @@ fun ProfileViewersHeaderIndicator(
             }
             Box(
                 modifier = Modifier
-                    .offset(x = 10.dp)
+                    .offset(x = 12.dp)
                     .size(24.dp)
                     .clip(CircleShape)
                     .border(1.5.dp, Color.White, CircleShape)
@@ -119,7 +123,7 @@ fun ProfileViewersHeaderIndicator(
             }
         }
 
-        Spacer(modifier = Modifier.width(6.dp))
+        Spacer(modifier = Modifier.width(4.dp))
 
         Text(
             text = if (unseen > 0) "+$unseen" else summary.viewers.size.toString(),
@@ -373,10 +377,24 @@ private fun ViewerViewItem(record: ProfileChatViewRecord) {
                     }
                 }
 
+                val timestampText = remember(record.viewedAtMs) {
+                    if (record.viewedAtMs > 0L) {
+                        SimpleDateFormat("MMM d, h:mm a", Locale.getDefault()).format(Date(record.viewedAtMs))
+                    } else {
+                        "Just now"
+                    }
+                }
                 Text(
                     text = "@${record.viewerUsername.ifBlank { record.viewerUid }} • $viewTypeLabel (${record.viewCount} views)",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = timestampText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )

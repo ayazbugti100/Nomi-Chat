@@ -365,11 +365,13 @@ fun QrScannerScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     var hasCameraPermission by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED
         )
     }
+    var hasScanned by remember { mutableStateOf(false) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -408,15 +410,18 @@ fun QrScannerScreen(
                                 val executor = Executors.newSingleThreadExecutor()
                                 analysis.setAnalyzer(executor) { imageProxy ->
                                     val mediaImage = imageProxy.image
-                                    if (mediaImage != null) {
+                                    if (mediaImage != null && !hasScanned) {
                                         val image = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
                                         scanner.process(image)
                                             .addOnSuccessListener { barcodes ->
-                                                for (barcode in barcodes) {
-                                                    val rawValue = barcode.rawValue
-                                                    if (!rawValue.isNullOrBlank()) {
-                                                        onScannedResult(rawValue)
-                                                        break
+                                                if (!hasScanned) {
+                                                    for (barcode in barcodes) {
+                                                        val rawValue = barcode.rawValue
+                                                        if (!rawValue.isNullOrBlank()) {
+                                                            hasScanned = true
+                                                            onScannedResult(rawValue)
+                                                            break
+                                                        }
                                                     }
                                                 }
                                             }
@@ -435,7 +440,7 @@ fun QrScannerScreen(
                         try {
                             cameraProvider.unbindAll()
                             cameraProvider.bindToLifecycle(
-                                ctx as androidx.lifecycle.LifecycleOwner,
+                                lifecycleOwner,
                                 CameraSelector.DEFAULT_BACK_CAMERA,
                                 preview,
                                 imageAnalyzer

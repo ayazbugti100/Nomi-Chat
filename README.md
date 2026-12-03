@@ -1,31 +1,30 @@
-# Neon Chat (Android)
+# Neon Chat (Android v2.0)
 
-Fast, modern, and encrypted Jetpack Compose communication app with real-time WebSocket transport, full WebRTC live voice & video calling, compressed photo & video sharing, voice notes, and unified single-thread messaging.
+Fast, modern, encrypted Jetpack Compose messaging app featuring real-time WebSocket & Cloud Firestore sync, WebRTC voice & video calling, QR Code Profile Cards with instant camera scanning, Real-Time Profile & Chat View Tracking, and custom adaptive icons.
 
-## Direct APK Download (v2.0)
+## APK Download
 
-- [Download NeonChat.apk](./Neon%20Chat/NeonChat.apk?raw=1) (~57 MB)
+- [Open Download Folder](./download/)
+- [Download NeonChat.apk](./download/NeonChat.apk?raw=1)
 
 ---
 
-### Key Features in this Build
+### Features in v2.0
 
-1. **WebRTC Live Voice & Video Calling**
-   - High-definition P2P voice and video calls powered by hardware echo cancellation and noise suppression.
-   - Real-time call signaling over WebSocket (`call_invite`, `call_offer`, `call_answer`, `call_ice_candidate`, `call_end`).
-   - Picture-in-Picture (PiP) local camera preview, remote full-screen video, speakerphone toggle, camera flip, and microphone mute.
+1. **QR Code Profile Card & Instant Camera Scanner**
+   - Personal QR Profile card accessible directly from Settings with auto-max screen brightness, custom Neon Chat branding, and Scan / Share / Save actions.
+   - Live CameraX + ML Kit QR scanner that resolves scanned profiles and adds contacts directly to your chat list.
 
-2. **Unified Single-Thread Chat Architecture**
-   - All messages, calls, voice notes, and media with the same contact sync seamlessly into a single thread without duplicate chat entries.
-   - Recent Calls list accurately records only actual voice/video calls.
+2. **Real-Time Profile & Chat View Tracker + Role-Based Admin Shield**
+   - Overlapping avatar preview and live unseen view counter badge in the top bar backed by Cloud Firestore & WebSockets.
+   - Full Viewers vs. Not Viewed modal with profile pictures, usernames, view counts, and timestamps.
+   - Admin Shield moderation icon restricted exclusively to the verified Admin account.
 
-3. **Rich Media & Audio Sharing**
-   - Send and receive photos, videos, and songs directly within chat bubbles with instant smooth playback.
-   - Voice note recording and playback with inline progress.
+3. **WebRTC Live Voice & Video Calling**
+   - End-to-end encrypted P2P voice and video calls with hardware echo cancellation, Picture-in-Picture preview, speaker toggle, camera flip, and mute.
 
-4. **Instant WebSocket Sync & Receipts**
-   - Instant messaging delivery with real-time delivery and seen indicators.
-   - Clean account reconnection and session switching without connection stalls.
+4. **Real-Time WebSocket Messaging, Stories & Unified Threads**
+   - Immediate message sending and delivery/read receipts, 24-hour Status stories with custom fonts/stickers/drawings, rich photo/video/audio sharing, and single-thread contact organization.
 
 5. **Custom Adaptive App Icon**
-   - Stylized dark forest green rounded-square icon with layered white chat bubbles, interior dots, and "Neon" typography formatted for circular safe zones.
+   - Emerald forest-green adaptive launcher icon with layered Neon Chat branding formatted for circular and squircle icon masks.

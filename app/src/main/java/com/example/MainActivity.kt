@@ -35,6 +35,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.NotificationsActive
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -44,6 +47,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -76,6 +80,7 @@ import com.example.data.ai.SmartReplyRepository
 import com.example.data.local.LocalAuthStore
 import com.example.data.model.AuthFlowMode
 import com.example.data.model.ChatPillFilter
+import com.example.data.model.ChatThread
 import com.example.data.model.IncomingMessageAlert
 import com.example.data.model.MainBottomTab
 import com.example.data.model.ThemeMode
@@ -93,6 +98,7 @@ import com.example.ui.auth.AuthScreen
 import com.example.ui.auth.GoogleSignInAccountInfo
 import com.example.ui.auth.onGoogleSignInClicked
 import com.example.ui.auth.signOutUser
+import com.example.ui.components.AvatarCircle
 import com.example.ui.components.NomiBottomBar
 import com.example.ui.components.SmallFloatingPopup
 import com.example.ui.screens.WebRtcCallScreenOverlay
@@ -571,6 +577,7 @@ private fun NomiChatMainShell(
     var isViewersModalOpen by remember { mutableStateOf(false) }
     var isQrCodeOpen by remember { mutableStateOf(false) }
     var isQrScannerOpen by remember { mutableStateOf(false) }
+    var scannedContactThread by remember { mutableStateOf<ChatThread?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(isViewersModalOpen) {
@@ -1044,7 +1051,10 @@ private fun NomiChatMainShell(
                         pendingModerationCount = pendingModerationCount,
                         onOpenAdminModeration = { if (isAdminSession) isAdminPanelOpen = true },
                         viewTrackerSummary = viewTrackerSummary,
-                        onOpenViewersModal = { isViewersModalOpen = true }
+                        onOpenViewersModal = {
+                            isViewersModalOpen = true
+                            viewModel.markAllProfileViewsSeen()
+                        }
                     )
                 }
             }
@@ -1433,12 +1443,76 @@ private fun NomiChatMainShell(
                 viewModel.scanAndAddQrContact(
                     qrPayload = payload,
                     onSuccess = { thread ->
-                        viewModel.openConversation(thread.id)
+                        scannedContactThread = thread
                     },
                     onError = { err ->
                         onShowGlobalPopup(err)
                     }
                 )
+            }
+        )
+    }
+
+    scannedContactThread?.let { scanned ->
+        AlertDialog(
+            onDismissRequest = { scannedContactThread = null },
+            title = {
+                Text(
+                    text = "Added to Neon Chat",
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    AvatarCircle(
+                        name = scanned.name,
+                        photoData = scanned.photoData,
+                        size = 76.dp,
+                        borderColor = EmeraldMid.copy(alpha = 0.5f)
+                    )
+                    Text(
+                        text = scanned.name,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    if (scanned.username.isNotBlank()) {
+                        Text(
+                            text = "@${scanned.username}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Text(
+                        text = "Contact added directly to your chat list.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val id = scanned.id
+                        scannedContactThread = null
+                        viewModel.openConversation(id)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = EmeraldDark),
+                    modifier = Modifier.testTag("qr_scanned_start_chat_button")
+                ) {
+                    Text("Start Chat", color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { scannedContactThread = null },
+                    modifier = Modifier.testTag("qr_scanned_close_button")
+                ) {
+                    Text("Done")
+                }
             }
         )
     }
