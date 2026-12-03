@@ -72,3 +72,8 @@ jobs:
           name: Latest Neon Chat APK
           files: "download/NeonChat.apk"
           make_latest: true
+
+      - name: Print direct APK download URLs
+        run: |
+          echo "Direct Raw APK: https://github.com/${{ github.repository }}/raw/${{ github.ref_name }}/download/NeonChat.apk" >> "$GITHUB_STEP_SUMMARY"
+          echo "Direct Release APK: https://github.com/${{ github.repository }}/releases/latest/download/NeonChat.apk" >> "$GITHUB_STEP_SUMMARY"

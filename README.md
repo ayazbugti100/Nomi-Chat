@@ -2,14 +2,6 @@
 
 Fast, modern, encrypted Jetpack Compose messaging app featuring real-time WebSocket & Cloud Firestore sync, WebRTC voice & video calling, QR Code Profile Cards with instant camera scanning, Real-Time Profile & Chat View Tracking, and custom emerald adaptive icons.
 
-## APK Download
-
-- [Download NeonChat.apk (Direct from `main`)](./download/NeonChat.apk?raw=1)
-- [Open Download Folder](./download/)
-- You can also download `NeonChat.apk` from the **Releases** tab (`Latest Neon Chat APK`).
-
----
-
 ### Features in v2.0
 
 1. **QR Code Profile Card & Instant Camera Scanner**
