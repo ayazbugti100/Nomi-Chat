@@ -31,8 +31,12 @@ jobs:
         env:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
-          if [ -n "$ANDROID_HOME" ] && [ -d "$ANDROID_HOME/cmdline-tools" ]; then
-            find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -exec sh -c 'yes | "$1" --licenses > /dev/null 2>&1 || true' _ {} \;
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          mkdir -p "$SDK_DIR/licenses"
+          printf '24333f8a63b6825ea9c5514f83c2829b004d1fee\nd56f5187479451eabf01fb78af6dfcb131a6481e\n' > "$SDK_DIR/licenses/android-sdk-license"
+          printf '84831b9409646a918e30573bab4c9c91346d8abd\n' > "$SDK_DIR/licenses/android-sdk-preview-license"
+          if [ -d "$SDK_DIR/cmdline-tools" ]; then
+            find "$SDK_DIR/cmdline-tools" -name sdkmanager -exec sh -c 'yes | "$1" --licenses > /dev/null 2>&1 || true' _ {} \;
           fi
           if [ ! -f debug.keystore ]; then
             if [ -f debug.keystore.base64 ]; then
@@ -63,7 +67,12 @@ jobs:
                     "package_name": "com.aistudio.nomichat.kqmxzv"
                   }
                 },
-                "oauth_client": [],
+                "oauth_client": [
+                  {
+                    "client_id": "823978809094-fodsvlvro4k776mkkk7bqclu0kkqra1b.apps.googleusercontent.com",
+                    "client_type": 3
+                  }
+                ],
                 "api_key": [
                   {
                     "current_key": "ci-placeholder-api-key"
@@ -83,7 +92,9 @@ jobs:
           gradle-version: "9.3.1"
 
       - name: Build APK into download folder
-        run: gradle :app:exportApkToDownload --no-daemon
+        env:
+          GRADLE_OPTS: "-Xmx3g"
+        run: gradle :app:exportApkToDownload --max-workers=2 -Dorg.gradle.jvmargs="-Xmx3g -Dfile.encoding=UTF-8"
 
       - name: Commit APK to download folder on branch
         run: |
