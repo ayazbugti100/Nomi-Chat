@@ -80,9 +80,12 @@ import com.example.ui.components.AvatarCircle
 import com.example.ui.theme.EmeraldDark
 import com.example.ui.theme.EmeraldMid
 import com.example.ui.theme.EmeraldVibrant
-import com.google.mlkit.vision.barcode.BarcodeScanning
-import com.google.mlkit.vision.common.InputImage
 import com.google.zxing.BarcodeFormat
+import com.google.zxing.BinaryBitmap
+import com.google.zxing.DecodeHintType
+import com.google.zxing.MultiFormatReader
+import com.google.zxing.PlanarYUVLuminanceSource
+import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeWriter
 import java.util.concurrent.Executors
 
@@ -105,15 +108,19 @@ fun QrCodeProfileScreen(
     val activity = remember(context) { context.findActivity() }
 
     // Auto-Max Screen Brightness
-    DisposableEffect(Unit) {
+    DisposableEffect(activity) {
         val window = activity?.window
         val originalBrightness = window?.attributes?.screenBrightness ?: -1f
-        window?.attributes = window?.attributes?.apply {
-            screenBrightness = 1.0f
+        if (window != null) {
+            val lp = window.attributes
+            lp.screenBrightness = 1.0f
+            window.attributes = lp
         }
         onDispose {
-            window?.attributes = window?.attributes?.apply {
-                screenBrightness = originalBrightness
+            if (window != null) {
+                val lp = window.attributes
+                lp.screenBrightness = originalBrightness
+                window.attributes = lp
             }
         }
     }
@@ -406,32 +413,49 @@ fun QrScannerScreen(
                             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                             .build()
                             .also { analysis ->
-                                val scanner = BarcodeScanning.getClient()
+                                val reader = MultiFormatReader().apply {
+                                    setHints(
+                                        mapOf(
+                                            DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
+                                            DecodeHintType.TRY_HARDER to true
+                                        )
+                                    )
+                                }
+                                val mainExecutor = ContextCompat.getMainExecutor(ctx)
                                 val executor = Executors.newSingleThreadExecutor()
                                 analysis.setAnalyzer(executor) { imageProxy ->
-                                    val mediaImage = imageProxy.image
-                                    if (mediaImage != null && !hasScanned) {
-                                        val image = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
-                                        scanner.process(image)
-                                            .addOnSuccessListener { barcodes ->
-                                                if (!hasScanned) {
-                                                    for (barcode in barcodes) {
-                                                        val rawValue = barcode.rawValue
-                                                        if (!rawValue.isNullOrBlank()) {
-                                                            hasScanned = true
-                                                            onScannedResult(rawValue)
-                                                            break
-                                                        }
-                                                    }
+                                    try {
+                                        if (!hasScanned && imageProxy.planes.isNotEmpty()) {
+                                            val yPlane = imageProxy.planes[0]
+                                            val buffer = yPlane.buffer
+                                            val bytes = ByteArray(buffer.remaining())
+                                            buffer.get(bytes)
+                                            val strideWidth = (yPlane.rowStride / yPlane.pixelStride.coerceAtLeast(1))
+                                                .coerceAtLeast(imageProxy.width)
+                                            val source = PlanarYUVLuminanceSource(
+                                                bytes,
+                                                strideWidth,
+                                                imageProxy.height,
+                                                0,
+                                                0,
+                                                imageProxy.width,
+                                                imageProxy.height,
+                                                false
+                                            )
+                                            val bitmap = BinaryBitmap(HybridBinarizer(source))
+                                            val rawValue = runCatching { reader.decodeWithState(bitmap)?.text }
+                                                .getOrNull()
+                                                ?.trim()
+                                            reader.reset()
+                                            if (!rawValue.isNullOrBlank() && !hasScanned) {
+                                                hasScanned = true
+                                                mainExecutor.execute {
+                                                    onScannedResult(rawValue)
                                                 }
                                             }
-                                            .addOnFailureListener {
-                                                Log.w("QrScanner", "Barcode scan error: ${it.message}")
-                                            }
-                                            .addOnCompleteListener {
-                                                imageProxy.close()
-                                            }
-                                    } else {
+                                        }
+                                    } catch (_: Exception) {
+                                    } finally {
                                         imageProxy.close()
                                     }
                                 }
