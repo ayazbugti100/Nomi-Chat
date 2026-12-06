@@ -19,8 +19,11 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -30,9 +33,12 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.ArrayDeque
+import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.resume
 import kotlin.math.min
 
 /**
@@ -252,6 +258,104 @@ class NeonWebSocketManager private constructor(
             }
         )
         return runCatching { sock.send(joinEnv.toJsonString()) }.getOrDefault(false)
+    }
+
+    fun hasRemoteEndpoint(): Boolean = _activeSocketUrl.value.isNotBlank()
+
+    suspend fun sendAuthRpc(
+        eventType: String,
+        userId: String,
+        payload: JSONObject,
+        timeoutMs: Long = 5000L
+    ): WsEnvelope? = withContext(Dispatchers.IO) {
+        val url = _activeSocketUrl.value
+        if (url.isBlank()) return@withContext null
+
+        val requestId = UUID.randomUUID().toString()
+        val rpcPayload = JSONObject(payload.toString()).apply {
+            put("requestId", requestId)
+        }
+        val requestEnvelope = WsEnvelope(
+            type = eventType,
+            userId = userId,
+            payload = rpcPayload,
+            id = requestId
+        )
+        val expectedUsername = rpcPayload.optString("username", "")
+            .trim()
+            .removePrefix("@")
+            .lowercase()
+
+        withTimeoutOrNull(timeoutMs) {
+            suspendCancellableCoroutine { cont ->
+                val completed = AtomicBoolean(false)
+                var rpcSocket: WebSocket? = null
+
+                fun finish(result: WsEnvelope?) {
+                    if (completed.compareAndSet(false, true)) {
+                        runCatching { rpcSocket?.close(1000, "RPC complete") }
+                        if (cont.isActive) {
+                            cont.resume(result)
+                        }
+                    }
+                }
+
+                val request = Request.Builder().url(url).build()
+                rpcSocket = client.newWebSocket(
+                    request,
+                    object : WebSocketListener() {
+                        override fun onOpen(webSocket: WebSocket, response: Response) {
+                            val sent = runCatching {
+                                webSocket.send(requestEnvelope.toJsonString())
+                            }.getOrDefault(false)
+                            if (!sent) {
+                                finish(null)
+                            }
+                        }
+
+                        override fun onMessage(webSocket: WebSocket, text: String) {
+                            val env = WsEnvelope.fromJsonString(text) ?: return
+                            if (env.type != WsEventType.AUTH_RESULT &&
+                                env.type != WsEventType.SYNC_SNAPSHOT
+                            ) {
+                                return
+                            }
+                            val respReqId = env.payload.optString("requestId", "").trim()
+                            val respUser = env.payload.optString("username", "")
+                                .trim()
+                                .removePrefix("@")
+                                .lowercase()
+                            val matches = (respReqId.isNotBlank() && respReqId == requestId) ||
+                                (respReqId.isBlank() && (
+                                    expectedUsername.isBlank() ||
+                                        respUser.isBlank() ||
+                                        respUser == expectedUsername
+                                    ))
+                            if (matches) {
+                                finish(env)
+                            }
+                        }
+
+                        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                            finish(null)
+                        }
+
+                        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                            finish(null)
+                        }
+
+                        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                            finish(null)
+                        }
+                    }
+                )
+
+                cont.invokeOnCancellation {
+                    completed.set(true)
+                    runCatching { rpcSocket?.cancel() }
+                }
+            }
+        }
     }
 
     fun updateEndpoint(rawUrl: String) {

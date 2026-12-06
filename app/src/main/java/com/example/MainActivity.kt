@@ -1,11 +1,14 @@
 package com.example
 
 import android.Manifest
+import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -120,9 +123,9 @@ import com.example.ui.screens.InAppAdminAlertBanner
 import com.example.ui.screens.PremiumFeaturesDialog
 import com.example.ui.screens.PrivacySettingsScreen
 import com.example.ui.screens.ProfileScreen
-import com.example.ui.screens.ProfileChatViewersModal
-import com.example.ui.screens.QrCodeProfileScreen
-import com.example.ui.screens.QrScannerScreen
+import com.example.ui.screens.ProfileViewersScreen
+import com.example.ui.screens.QrCodeScreen
+import com.example.ui.screens.QrCodeTab
 import com.example.ui.screens.ReportAccountDialog
 import com.example.ui.screens.StoryEditorScreen
 import com.example.ui.screens.StoryViewerScreen
@@ -141,6 +144,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     private var notificationContactIdState by mutableStateOf<String?>(null)
@@ -279,7 +283,8 @@ fun AppNavigation(
 
     LaunchedEffect(prefs?.wsServerUrl) {
         prefs?.wsServerUrl?.let { url ->
-            NeonWebSocketManager.getInstance(appContext).updateEndpoint(url)
+            val effectiveUrl = url.ifBlank { BuildConfig.WEBSOCKET_URL }
+            NeonWebSocketManager.getInstance(appContext).updateEndpoint(effectiveUrl)
         }
     }
 
@@ -409,8 +414,10 @@ fun AppNavigation(
                         }
                     },
                     onAuthSuccess = {
-                        globalAuthError = null
-                        bottomTab = MainBottomTab.CHATS
+                        if (activeSessionState != null) {
+                            globalAuthError = null
+                            bottomTab = MainBottomTab.CHATS
+                        }
                     },
                     networkStatus = networkStatus
                 )
@@ -576,7 +583,9 @@ private fun NomiChatMainShell(
     val viewTrackerSummary by viewModel.viewTrackerState.collectAsStateWithLifecycle()
     var isViewersModalOpen by remember { mutableStateOf(false) }
     var isQrCodeOpen by remember { mutableStateOf(false) }
-    var isQrScannerOpen by remember { mutableStateOf(false) }
+    var qrScanResetKey by remember { mutableIntStateOf(0) }
+    var isResolvingQrScan by remember { mutableStateOf(false) }
+    var qrScannerFeedback by remember { mutableStateOf<String?>(null) }
     var scannedContactThread by remember { mutableStateOf<ChatThread?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -1054,7 +1063,8 @@ private fun NomiChatMainShell(
                         onOpenViewersModal = {
                             isViewersModalOpen = true
                             viewModel.markAllProfileViewsSeen()
-                        }
+                        },
+                        onQuickAddByLinkOrUsername = viewModel::addDirectChatByLinkAndOpen
                     )
                 }
             }
@@ -1393,63 +1403,120 @@ private fun NomiChatMainShell(
     }
 
     if (isViewersModalOpen) {
-        ProfileChatViewersModal(
+        ProfileViewersScreen(
             summary = viewTrackerSummary,
-            onDismiss = { isViewersModalOpen = false },
-            onOpenContactChat = { cid ->
+            onBack = { isViewersModalOpen = false },
+            onOpenSettings = {
                 isViewersModalOpen = false
-                viewModel.openConversation(cid)
+                isPrivacySettingsOpen = true
+            },
+            onOpenChatWithViewer = { record ->
+                isViewersModalOpen = false
+                viewModel.openOrCreateChatWithViewer(
+                    viewerUid = record.viewerUid,
+                    viewerUsername = record.viewerUsername,
+                    viewerName = record.viewerName,
+                    viewerPhoto = record.viewerPhotoData,
+                    onSuccess = { cid ->
+                        viewModel.openConversation(cid)
+                    }
+                )
             }
         )
     }
 
     if (isQrCodeOpen) {
-        QrCodeProfileScreen(
+        QrCodeScreen(
             profile = profile,
-            onBack = { isQrCodeOpen = false },
-            onOpenScanner = {
+            initialTab = QrCodeTab.MY_CODE,
+            onBack = {
                 isQrCodeOpen = false
-                isQrScannerOpen = true
+                isResolvingQrScan = false
+                qrScannerFeedback = null
             },
-            onShareQr = { payload ->
+            onCopyLink = { _ ->
+                onShowGlobalPopup(context.getString(R.string.qr_link_copied))
+            },
+            onShareLink = { link ->
                 val sendIntent = android.content.Intent().apply {
                     action = android.content.Intent.ACTION_SEND
-                    putExtra(android.content.Intent.EXTRA_TEXT, "Add me on Neon Chat! Scan my QR code or use payload: $payload")
+                    putExtra(android.content.Intent.EXTRA_TEXT, "Add me on Neon Chat: $link")
                     type = "text/plain"
                 }
-                val shareIntent = android.content.Intent.createChooser(sendIntent, "Share Neon Chat QR")
+                val shareIntent = android.content.Intent.createChooser(sendIntent, "Share Neon Chat Profile")
                 context.startActivity(shareIntent)
             },
             onSaveQr = { bitmap ->
-                runCatching {
-                    val cachePath = java.io.File(context.cacheDir, "images")
-                    cachePath.mkdirs()
-                    val stream = java.io.FileOutputStream(java.io.File(cachePath, "neon_qr.png"))
-                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)
-                    stream.close()
-                    onShowGlobalPopup("QR code saved to cache successfully!")
-                }.onFailure {
-                    onShowGlobalPopup("Failed to save QR code.")
+                val handle = profile?.username?.trim().orEmpty().ifBlank { "user" }
+                scope.launch {
+                    val savedOk = withContext(Dispatchers.IO) {
+                        runCatching {
+                            val fileName = "NeonChat_QR_${handle}_${System.currentTimeMillis()}.png"
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                val values = ContentValues().apply {
+                                    put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                                    put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                                    put(
+                                        MediaStore.Images.Media.RELATIVE_PATH,
+                                        "${Environment.DIRECTORY_PICTURES}/NeonChat"
+                                    )
+                                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                                }
+                                val resolver = context.contentResolver
+                                val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                                    ?: throw IllegalStateException("MediaStore insert returned null")
+                                resolver.openOutputStream(uri)?.use { stream ->
+                                    if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)) {
+                                        throw IllegalStateException("Bitmap compress failed")
+                                    }
+                                } ?: throw IllegalStateException("Unable to open MediaStore stream")
+                                values.clear()
+                                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                                resolver.update(uri, values, null, null)
+                            } else {
+                                val picturesDir = context.getExternalFilesDir(Environment.DIRECTORY_PICTURES)
+                                    ?: java.io.File(context.cacheDir, "images")
+                                picturesDir.mkdirs()
+                                java.io.FileOutputStream(java.io.File(picturesDir, fileName)).use { stream ->
+                                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)
+                                }
+                            }
+                            true
+                        }.getOrDefault(false)
+                    }
+                    if (savedOk) {
+                        onShowGlobalPopup("QR code saved to Gallery!")
+                    } else {
+                        onShowGlobalPopup("Failed to save QR code.")
+                    }
                 }
-            }
-        )
-    }
-
-    if (isQrScannerOpen) {
-        QrScannerScreen(
-            onBack = { isQrScannerOpen = false },
+            },
             onScannedResult = { payload ->
-                isQrScannerOpen = false
+                if (isResolvingQrScan) return@QrCodeScreen
+                isResolvingQrScan = true
+                qrScannerFeedback = null
                 viewModel.scanAndAddQrContact(
                     qrPayload = payload,
                     onSuccess = { thread ->
+                        isResolvingQrScan = false
+                        isQrCodeOpen = false
+                        onSelectBottomTab(MainBottomTab.CHATS)
                         scannedContactThread = thread
                     },
                     onError = { err ->
-                        onShowGlobalPopup(err)
+                        isResolvingQrScan = false
+                        qrScanResetKey++
+                        qrScannerFeedback = err
                     }
                 )
-            }
+            },
+            onScanError = { msg ->
+                qrScannerFeedback = msg
+            },
+            scanResetKey = qrScanResetKey,
+            isResolvingContact = isResolvingQrScan,
+            scannerFeedbackMessage = qrScannerFeedback,
+            onConsumeScannerFeedback = { qrScannerFeedback = null }
         )
     }
 

@@ -96,6 +96,7 @@ import com.example.ui.components.resolveImageModel
 import com.example.R
 import com.example.data.model.ChatThread
 import com.example.data.model.ThemeMode
+import com.example.data.repository.NomiChatRepository
 import com.example.ui.components.AvatarCircle
 import com.example.ui.components.EmeraldWaveHeader
 import com.example.ui.components.USERNAME_CHAR_REGEX
@@ -391,23 +392,32 @@ fun AddContactDialog(
                         OutlinedTextField(
                             value = username,
                             onValueChange = { raw ->
-                                val sanitized = sanitizeUsernameInput(
-                                    raw = raw,
-                                    maxLength = 40,
-                                    allowLeadingAt = true,
-                                    forceLowercase = false
-                                )
-                                username = sanitized.value
-                                invalidCharWarning = sanitized.hadDisallowedInput
-                                if (sanitized.hadDisallowedInput) {
-                                    errorShakeCount++
-                                }
-                                if (usernameSearchState != UsernameSearchState.Idle) {
-                                    onResetSearch()
+                                val parsedLink = NomiChatRepository.parseProfileLookupInput(raw)
+                                    ?.takeIf { it.isLinkOrPayload && it.username.isNotBlank() }
+                                if (parsedLink != null) {
+                                    val cleanParsed = parsedLink.username.take(40)
+                                    username = cleanParsed
+                                    invalidCharWarning = false
+                                    onSearchUsername(cleanParsed)
+                                } else {
+                                    val sanitized = sanitizeUsernameInput(
+                                        raw = raw,
+                                        maxLength = 40,
+                                        allowLeadingAt = true,
+                                        forceLowercase = false
+                                    )
+                                    username = sanitized.value
+                                    invalidCharWarning = sanitized.hadDisallowedInput
+                                    if (sanitized.hadDisallowedInput) {
+                                        errorShakeCount++
+                                    }
+                                    if (usernameSearchState != UsernameSearchState.Idle) {
+                                        onResetSearch()
+                                    }
                                 }
                             },
-                            label = { Text("Username") },
-                            placeholder = { Text("Enter exact @username") },
+                            label = { Text("Username or Link") },
+                            placeholder = { Text("Paste link or @username") },
                             singleLine = true,
                             isError = isInputUsernameInvalid,
                             colors = OutlinedTextFieldDefaults.colors(

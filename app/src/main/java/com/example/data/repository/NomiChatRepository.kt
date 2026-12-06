@@ -126,49 +126,40 @@ class NomiChatRepository(
         viewTrackerRepo.publishPublicHandle(userId, username, displayName, photoData)
 
     override suspend fun resolveUserByQrPayload(payload: String): DirectoryLookupResult? {
-        val cleanPayload = payload.trim()
-        var username = ""
-        var uid = ""
-        when {
-            cleanPayload.startsWith("nomichat://user") -> {
-                val uri = android.net.Uri.parse(cleanPayload)
-                username = uri.getQueryParameter("username").orEmpty().removePrefix("@").trim()
-                uid = uri.getQueryParameter("uid").orEmpty().trim()
-            }
-            cleanPayload.contains("username=") -> {
-                username = cleanPayload.substringAfter("username=").substringBefore("&").removePrefix("@").trim()
-                if (cleanPayload.contains("uid=")) {
-                    uid = cleanPayload.substringAfter("uid=").substringBefore("&").trim()
-                }
-            }
-            else -> username = cleanPayload.removePrefix("@").trim()
+        val parsed = parseProfileLookupInput(payload) ?: return null
+        val username = parsed.username
+        val uid = parsed.uid
+        if (username.isNotBlank()) {
+            lookupUserByUsername(username, viewerUserId = activeUserIdOrNull().orEmpty())
+                .getOrNull()
+                ?.let { return it }
         }
-        val lookupKey = username.ifBlank { uid }
-        if (lookupKey.isBlank()) return null
-        val handleData = if (username.isNotBlank()) viewTrackerRepo.resolvePublicHandle(username) else null
-        if (handleData != null) {
-            return DirectoryLookupResult(
-                username = handleData["handle"] as? String ?: username,
-                displayName = handleData["displayName"] as? String ?: username,
-                ownerUid = handleData["authUid"] as? String ?: handleData["userId"] as? String ?: uid,
-                bio = "",
-                photoData = handleData["photoData"] as? String,
-                verified = true,
-                accountStatus = "active"
-            )
-        }
-        return lookupUserByUsername(username).getOrNull()
-            ?: uid.takeIf { it.isNotBlank() }?.let { store.getAccountSnapshot(it) }?.let { snap ->
-                DirectoryLookupResult(
+        if (uid.isNotBlank()) {
+            store.getAccountSnapshot(uid)?.let { snap ->
+                return DirectoryLookupResult(
                     username = snap.username,
                     displayName = snap.displayName,
                     ownerUid = snap.userId.ifBlank { uid },
                     bio = snap.bio,
                     photoData = snap.photoData,
+                    bannerData = snap.bannerData,
                     verified = snap.verified,
                     accountStatus = snap.accountStatus
                 )
             }
+        }
+        if (username.isNotBlank() && uid.isNotBlank()) {
+            return DirectoryLookupResult(
+                username = username,
+                displayName = username,
+                ownerUid = uid,
+                bio = "",
+                photoData = null,
+                verified = true,
+                accountStatus = "active"
+            )
+        }
+        return null
     }
 
     override val requiresInitialCloudSetup: Boolean = true
@@ -593,16 +584,34 @@ class NomiChatRepository(
     ): Result<Unit> {
         val res = store.changePassword(userId, currentPassword, newPassword)
         if (res.isSuccess) {
+            val snap = store.exportAccountSnapshot(userId)
+            val handle = resolveHandle(userId)
             wsManager.sendOrQueue(
                 eventType = WsEventType.PASSWORD_CHANGE,
                 userId = userId,
                 payload = JSONObject().apply {
                     put("userId", userId)
-                    put("username", resolveHandle(userId))
+                    put("username", handle)
+                    snap?.optString("passwordSalt", "")?.takeIf { it.isNotBlank() }?.let { put("passwordSalt", it) }
+                    snap?.optString("passwordHash", "")?.takeIf { it.isNotBlank() }?.let { put("passwordHash", it) }
+                    put("newPassword", newPassword)
                     put("updatedAtSec", System.currentTimeMillis() / 1000L)
                 },
                 dedupeKey = "pw_change_$userId"
             )
+            if (snap != null) {
+                wsManager.sendOrQueue(
+                    eventType = WsEventType.ACCOUNT_BACKUP,
+                    userId = userId,
+                    payload = JSONObject().apply {
+                        put("userId", userId)
+                        put("username", handle)
+                        put("account", snap)
+                        put("updatedAtSec", System.currentTimeMillis() / 1000L)
+                    },
+                    dedupeKey = "backup_$userId"
+                )
+            }
         }
         return res
     }
@@ -659,7 +668,34 @@ class NomiChatRepository(
     override suspend fun lookupUserByUsername(
         username: String,
         viewerUserId: String
-    ): Result<DirectoryLookupResult?> = store.lookupUserByUsername(username, viewerUserId)
+    ): Result<DirectoryLookupResult?> {
+        val cleanHandle = parseProfileLookupInput(username)?.username?.takeIf { it.isNotBlank() }
+            ?: exactUsernameOrNull(username)
+            ?: return Result.success(null)
+        val localResult = store.lookupUserByUsername(cleanHandle, viewerUserId)
+        val localMatch = localResult.getOrNull()
+        if (localMatch != null) return localResult
+        val handleData = viewTrackerRepo.resolvePublicHandle(cleanHandle)
+        if (handleData != null) {
+            val resolvedHandle = (handleData["handle"] as? String)?.takeIf { it.isNotBlank() } ?: cleanHandle
+            val resolvedName = (handleData["displayName"] as? String)?.takeIf { it.isNotBlank() } ?: resolvedHandle
+            val resolvedUid = (handleData["authUid"] as? String)?.takeIf { it.isNotBlank() }
+                ?: (handleData["userId"] as? String).orEmpty()
+            val resolvedPhoto = (handleData["photoData"] as? String)?.takeIf { it.isNotBlank() }
+            return Result.success(
+                DirectoryLookupResult(
+                    username = resolvedHandle,
+                    displayName = resolvedName,
+                    ownerUid = resolvedUid,
+                    bio = "",
+                    photoData = resolvedPhoto,
+                    verified = true,
+                    accountStatus = "active"
+                )
+            )
+        }
+        return localResult
+    }
 
     override suspend fun addContact(
         userId: String,
@@ -668,7 +704,9 @@ class NomiChatRepository(
         phone: String,
         threadType: String,
         peerUid: String,
-        isRegisteredPeer: Boolean
+        isRegisteredPeer: Boolean,
+        peerPhotoData: String?,
+        peerBio: String
     ): Result<String> {
         val res = store.addContact(
             usernameKey = userId,
@@ -677,22 +715,41 @@ class NomiChatRepository(
             phone = phone,
             threadType = threadType,
             peerUid = peerUid,
-            isRegisteredPeer = isRegisteredPeer
+            isRegisteredPeer = isRegisteredPeer,
+            peerPhotoDataOverride = peerPhotoData,
+            peerBioOverride = peerBio
         )
         res.onSuccess { contactId ->
+            val selfSnap = store.getAccountSnapshot(userId)
+            val selfHandle = selfSnap?.username?.takeIf { it.isNotBlank() } ?: resolveHandle(userId)
+            val cleanTargetHandle = normalizeUsername(username)
+            val peerTarget = peerUid.trim().ifBlank { cleanTargetHandle }
             wsManager.sendOrQueue(
                 eventType = WsEventType.CONTACT_ADD,
                 userId = userId,
                 payload = JSONObject().apply {
                     put("userId", userId)
+                    put("senderUserId", userId)
+                    put("senderUsername", selfHandle)
+                    put("senderDisplayName", selfSnap?.displayName?.ifBlank { selfHandle } ?: selfHandle)
+                    put("senderBio", selfSnap?.bio.orEmpty())
+                    put("senderPhotoData", selfSnap?.photoData ?: JSONObject.NULL)
+                    put("senderVerified", selfSnap?.verified == true)
+                    put("recipientUserId", peerUid)
+                    put("recipientUsername", cleanTargetHandle)
+                    put("to", peerTarget)
+                    put("target", peerTarget)
+                    put("recipient", cleanTargetHandle.ifBlank { peerUid })
                     put("contactId", contactId)
-                    put("username", normalizeUsername(username))
+                    put("username", cleanTargetHandle)
                     put("name", name)
                     put("threadType", threadType)
                     put("peerUid", peerUid)
                     put("isRegisteredPeer", isRegisteredPeer)
+                    if (peerPhotoData != null) put("peerPhotoData", peerPhotoData)
+                    if (peerBio.isNotBlank()) put("peerBio", peerBio)
                 },
-                dedupeKey = "contact_add_$contactId"
+                dedupeKey = "contact_add_${userId}_${peerTarget.ifBlank { contactId }}"
             )
         }
         return res
@@ -961,6 +1018,9 @@ class NomiChatRepository(
                     WsEventType.TYPING_STATUS -> {
                         store.applyRemoteTypingStatus(envelope.payload)
                     }
+                    WsEventType.CONTACT_ADD -> {
+                        store.applyRemoteContactAdd(userId, envelope.payload)
+                    }
                     WsEventType.MODERATION_ALERT -> {
                         val p = envelope.payload
                         store.appendModerationAlert(
@@ -1009,6 +1069,12 @@ class NomiChatRepository(
                     }
                     WsEventType.SYNC_SNAPSHOT -> {
                         store.applyRemoteFullSyncSnapshot(userId, envelope.payload)
+                    }
+                    WsEventType.AUTH_RESULT -> {
+                        val ok = envelope.payload.optBoolean("ok", true)
+                        if (ok) {
+                            store.restoreAccountFromRemoteSnapshot(envelope.payload)
+                        }
                     }
                     WsEventType.SYNC_REQUEST -> {
                         wsManager.flushOutboxNow()
@@ -1418,6 +1484,76 @@ class NomiChatRepository(
             }
         }
 
+        data class ParsedProfileLookup(
+            val username: String,
+            val uid: String = "",
+            val isLinkOrPayload: Boolean = false
+        )
+
+        fun parseProfileLookupInput(raw: String): ParsedProfileLookup? {
+            val trimmed = raw.trim()
+            if (trimmed.isBlank()) return null
+            val lower = trimmed.lowercase()
+
+            fun queryParam(input: String, key: String): String {
+                val query = input.substringAfter("?", "")
+                if (query.isBlank()) return ""
+                return query.split("&")
+                    .mapNotNull { part ->
+                        val eq = part.indexOf('=')
+                        if (eq <= 0) null else part.substring(0, eq) to part.substring(eq + 1)
+                    }
+                    .firstOrNull { (k, _) -> k.equals(key, ignoreCase = true) }
+                    ?.second
+                    ?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
+                    ?.trim()
+                    .orEmpty()
+            }
+
+            if (lower.startsWith("nomichat://")) {
+                val uRaw = queryParam(trimmed, "username").ifBlank {
+                    trimmed.removePrefix("nomichat://").substringAfter("/u/", "").substringBefore("?").substringBefore("/")
+                }.removePrefix("@")
+                val uid = queryParam(trimmed, "uid")
+                val cleanU = exactUsernameOrNull(uRaw).orEmpty()
+                return if (cleanU.isNotBlank() || uid.isNotBlank()) {
+                    ParsedProfileLookup(username = cleanU, uid = uid, isLinkOrPayload = true)
+                } else null
+            }
+
+            if (lower.startsWith("http://") || lower.startsWith("https://") || lower.contains("nomichat.app/u/")) {
+                val withoutQuery = trimmed.substringBefore("?").substringBefore("#").trimEnd('/')
+                val handleFromPath = when {
+                    withoutQuery.contains("/u/", ignoreCase = true) -> {
+                        val idx = withoutQuery.lastIndexOf("/u/", ignoreCase = true)
+                        withoutQuery.substring(idx + 3).substringBefore("/")
+                    }
+                    withoutQuery.contains("/user/", ignoreCase = true) -> {
+                        val idx = withoutQuery.lastIndexOf("/user/", ignoreCase = true)
+                        withoutQuery.substring(idx + 6).substringBefore("/")
+                    }
+                    else -> ""
+                }.ifBlank { queryParam(trimmed, "username") }.removePrefix("@")
+                val uid = queryParam(trimmed, "uid")
+                val cleanU = exactUsernameOrNull(handleFromPath).orEmpty()
+                return if (cleanU.isNotBlank() || uid.isNotBlank()) {
+                    ParsedProfileLookup(username = cleanU, uid = uid, isLinkOrPayload = true)
+                } else null
+            }
+
+            if (lower.contains("username=")) {
+                val rawHandle = trimmed.substringAfter("username=").substringBefore("&").removePrefix("@").trim()
+                val uid = if (lower.contains("uid=")) trimmed.substringAfter("uid=").substringBefore("&").trim() else ""
+                val cleanU = exactUsernameOrNull(rawHandle).orEmpty()
+                return if (cleanU.isNotBlank() || uid.isNotBlank()) {
+                    ParsedProfileLookup(username = cleanU, uid = uid, isLinkOrPayload = true)
+                } else null
+            }
+
+            val plain = exactUsernameOrNull(trimmed) ?: return null
+            return ParsedProfileLookup(username = plain, uid = "", isLinkOrPayload = false)
+        }
+
         fun canViewerSeeProfile(
             profileVisibility: String?,
             allowedViewerUids: List<String>,
@@ -1558,7 +1694,56 @@ class NomiChatRepository(
                 is LocalAuthOutcome.Success -> {
                     val savedProfile = store.getAccountSnapshot(cleanHandle)
                     val finalUid = savedProfile?.userId?.ifBlank { uid } ?: uid
+                    val fullSnapshot = store.exportAccountSnapshot(cleanHandle)
+                    val registerPayload = JSONObject().apply {
+                        put("userId", finalUid)
+                        put("username", cleanHandle)
+                        put("displayName", cleanName)
+                        put("dob", cleanDob)
+                        put("password", password)
+                        fullSnapshot?.optString("passwordSalt", "")?.takeIf { it.isNotBlank() }?.let { put("passwordSalt", it) }
+                        fullSnapshot?.optString("passwordHash", "")?.takeIf { it.isNotBlank() }?.let { put("passwordHash", it) }
+                        put("provider", "username")
+                        put("bio", savedProfile?.bio ?: "Dream Big... 💚")
+                        put("accountStatus", "active")
+                        if (fullSnapshot != null) put("account", fullSnapshot)
+                        put("updatedAtSec", System.currentTimeMillis() / 1000L)
+                    }
+
+                    if (wsManager?.hasRemoteEndpoint() == true) {
+                        val rpcResp = wsManager.sendAuthRpc(
+                            eventType = WsEventType.AUTH_REGISTER,
+                            userId = finalUid,
+                            payload = registerPayload
+                        )
+                        if (rpcResp != null && !rpcResp.payload.optBoolean("ok", true)) {
+                            val serverMsg = rpcResp.payload.optString("error", "")
+                                .ifBlank { rpcResp.payload.optString("message", "Unable to register account.") }
+                            store.rollbackAccountByUsername(cleanHandle)
+                            return UsernameAuthResult.Error(serverMsg)
+                        }
+                    }
+
                     wsManager?.attachSession(finalUid, cleanHandle, forceReconnect = true)
+                    wsManager?.sendOrQueue(
+                        eventType = WsEventType.AUTH_REGISTER,
+                        userId = finalUid,
+                        payload = registerPayload,
+                        dedupeKey = "auth_register_$finalUid"
+                    )
+                    if (fullSnapshot != null) {
+                        wsManager?.sendOrQueue(
+                            eventType = WsEventType.ACCOUNT_BACKUP,
+                            userId = finalUid,
+                            payload = JSONObject().apply {
+                                put("userId", finalUid)
+                                put("username", cleanHandle)
+                                put("account", fullSnapshot)
+                                put("updatedAtSec", System.currentTimeMillis() / 1000L)
+                            },
+                            dedupeKey = "backup_$finalUid"
+                        )
+                    }
                     wsManager?.sendOrQueue(
                         eventType = WsEventType.PROFILE_UPDATE,
                         userId = finalUid,
@@ -1614,13 +1799,91 @@ class NomiChatRepository(
                 }
             }
 
-            return when (val outcome = store.returningLogin(cleanHandle, password)) {
+            val localOutcome = store.returningLogin(cleanHandle, password)
+            if (localOutcome is LocalAuthOutcome.Error && wsManager?.hasRemoteEndpoint() == true) {
+                val rpcResp = wsManager.sendAuthRpc(
+                    eventType = WsEventType.AUTH_LOGIN,
+                    userId = cleanHandle,
+                    payload = JSONObject().apply {
+                        put("username", cleanHandle)
+                        put("password", password)
+                        put("requestedAtMs", System.currentTimeMillis())
+                    }
+                )
+                if (rpcResp != null) {
+                    val respPayload = rpcResp.payload
+                    val ok = respPayload.optBoolean("ok", false)
+                    val isBanned = respPayload.optBoolean("banned", false) ||
+                        respPayload.optString("accountStatus", "") == "banned"
+                    if (isBanned) {
+                        store.restoreAccountFromRemoteSnapshot(respPayload, rawPasswordFallback = password)
+                        val snap = store.getAccountSnapshot(cleanHandle)
+                        return UsernameAuthResult.Banned(
+                            userId = snap?.userId?.ifBlank { cleanHandle } ?: cleanHandle,
+                            username = cleanHandle,
+                            displayName = snap?.displayName?.ifBlank { cleanHandle } ?: cleanHandle,
+                            photoData = snap?.photoData,
+                            message = respPayload.optString("message", "Your ID is banned").ifBlank { "Your ID is banned" }
+                        )
+                    }
+                    if (ok) {
+                        val restored = store.restoreAccountFromRemoteSnapshot(respPayload, rawPasswordFallback = password)
+                        if (restored is LocalAuthOutcome.Success) {
+                            val snap = store.getAccountSnapshot(cleanHandle)
+                            val uid = snap?.userId?.ifBlank { cleanHandle } ?: cleanHandle
+                            val name = snap?.displayName?.ifBlank { cleanHandle } ?: cleanHandle
+                            val dob = snap?.dob?.ifBlank { "2000-01-01" } ?: "2000-01-01"
+                            wsManager.attachSession(uid, cleanHandle, forceReconnect = true)
+                            wsManager.requestBackendSync(uid)
+                            return UsernameAuthResult.Success(
+                                userId = uid,
+                                username = cleanHandle,
+                                displayName = name,
+                                dob = dob,
+                                email = snap?.email.orEmpty(),
+                                emailVerified = snap?.verified == true && snap.email.equals(ADMIN_GMAIL, ignoreCase = true)
+                            )
+                        } else if (restored is LocalAuthOutcome.Banned) {
+                            val snap = store.getAccountSnapshot(cleanHandle)
+                            return UsernameAuthResult.Banned(
+                                userId = snap?.userId?.ifBlank { cleanHandle } ?: cleanHandle,
+                                username = cleanHandle,
+                                displayName = snap?.displayName?.ifBlank { cleanHandle } ?: cleanHandle,
+                                photoData = snap?.photoData,
+                                message = restored.message
+                            )
+                        }
+                    } else {
+                        val serverErr = respPayload.optString("error", "")
+                            .ifBlank { respPayload.optString("message", "") }
+                        if (serverErr.isNotBlank()) {
+                            return UsernameAuthResult.Error(serverErr)
+                        }
+                    }
+                }
+            }
+
+            return when (localOutcome) {
                 is LocalAuthOutcome.Success -> {
                     val snap = store.getAccountSnapshot(cleanHandle)
                     val uid = snap?.userId?.ifBlank { cleanHandle } ?: cleanHandle
                     val name = snap?.displayName?.ifBlank { cleanHandle } ?: cleanHandle
                     val dob = snap?.dob?.ifBlank { "2000-01-01" } ?: "2000-01-01"
+                    val fullSnapshot = store.exportAccountSnapshot(cleanHandle)
                     wsManager?.attachSession(uid, cleanHandle, forceReconnect = true)
+                    if (fullSnapshot != null) {
+                        wsManager?.sendOrQueue(
+                            eventType = WsEventType.ACCOUNT_BACKUP,
+                            userId = uid,
+                            payload = JSONObject().apply {
+                                put("userId", uid)
+                                put("username", cleanHandle)
+                                put("account", fullSnapshot)
+                                put("updatedAtSec", System.currentTimeMillis() / 1000L)
+                            },
+                            dedupeKey = "backup_$uid"
+                        )
+                    }
                     wsManager?.requestBackendSync(uid)
                     UsernameAuthResult.Success(
                         userId = uid,
@@ -1638,10 +1901,10 @@ class NomiChatRepository(
                         username = cleanHandle,
                         displayName = snap?.displayName?.ifBlank { cleanHandle } ?: cleanHandle,
                         photoData = snap?.photoData,
-                        message = outcome.message
+                        message = localOutcome.message
                     )
                 }
-                is LocalAuthOutcome.Error -> UsernameAuthResult.Error(outcome.message)
+                is LocalAuthOutcome.Error -> UsernameAuthResult.Error(localOutcome.message)
             }
         }
 
@@ -1664,16 +1927,74 @@ class NomiChatRepository(
                 preferredDob = preferredDob
             )
             if (outcome is UsernameAuthResult.Success) {
+                val googlePayload = JSONObject().apply {
+                    put("userId", outcome.userId)
+                    put("username", outcome.username)
+                    put("displayName", outcome.displayName)
+                    put("email", email)
+                    put("emailVerified", emailVerified)
+                    put("dob", outcome.dob)
+                    put("provider", "google")
+                }
+                if (wsManager?.hasRemoteEndpoint() == true) {
+                    val rpcResp = wsManager.sendAuthRpc(
+                        eventType = WsEventType.AUTH_GOOGLE,
+                        userId = outcome.userId,
+                        payload = googlePayload
+                    )
+                    if (rpcResp != null && rpcResp.payload.optBoolean("ok", false)) {
+                        val restored = store.restoreAccountFromRemoteSnapshot(rpcResp.payload)
+                        if (restored is LocalAuthOutcome.Banned) {
+                            val snap = store.getAccountSnapshot(outcome.userId)
+                            return UsernameAuthResult.Banned(
+                                userId = outcome.userId,
+                                username = snap?.username ?: outcome.username,
+                                displayName = snap?.displayName ?: outcome.displayName,
+                                photoData = snap?.photoData,
+                                message = restored.message
+                            )
+                        }
+                    }
+                }
+
                 val snap = store.getAccountSnapshot(outcome.userId)
-                wsManager?.attachSession(outcome.userId, outcome.username, forceReconnect = true)
+                val fullSnapshot = store.exportAccountSnapshot(outcome.userId)
+                val resolvedHandle = snap?.username?.ifBlank { outcome.username } ?: outcome.username
+                val resolvedName = snap?.displayName?.ifBlank { outcome.displayName } ?: outcome.displayName
+                val resolvedDob = snap?.dob?.ifBlank { outcome.dob } ?: outcome.dob
+
+                wsManager?.attachSession(outcome.userId, resolvedHandle, forceReconnect = true)
+                wsManager?.sendOrQueue(
+                    eventType = WsEventType.AUTH_GOOGLE,
+                    userId = outcome.userId,
+                    payload = googlePayload.apply {
+                        put("username", resolvedHandle)
+                        put("displayName", resolvedName)
+                        if (fullSnapshot != null) put("account", fullSnapshot)
+                    },
+                    dedupeKey = "auth_google_${outcome.userId}"
+                )
+                if (fullSnapshot != null) {
+                    wsManager?.sendOrQueue(
+                        eventType = WsEventType.ACCOUNT_BACKUP,
+                        userId = outcome.userId,
+                        payload = JSONObject().apply {
+                            put("userId", outcome.userId)
+                            put("username", resolvedHandle)
+                            put("account", fullSnapshot)
+                            put("updatedAtSec", System.currentTimeMillis() / 1000L)
+                        },
+                        dedupeKey = "backup_${outcome.userId}"
+                    )
+                }
                 wsManager?.sendOrQueue(
                     eventType = WsEventType.PROFILE_UPDATE,
                     userId = outcome.userId,
                     payload = JSONObject().apply {
                         put("userId", outcome.userId)
-                        put("username", outcome.username)
-                        put("displayName", outcome.displayName)
-                        put("dob", outcome.dob)
+                        put("username", resolvedHandle)
+                        put("displayName", resolvedName)
+                        put("dob", resolvedDob)
                         put("bio", snap?.bio ?: "Dream Big... 💚")
                         put("photoData", snap?.photoData ?: JSONObject.NULL)
                         put("bannerData", snap?.bannerData ?: JSONObject.NULL)
@@ -1685,6 +2006,9 @@ class NomiChatRepository(
                 )
                 wsManager?.requestBackendSync(outcome.userId)
                 return outcome.copy(
+                    username = resolvedHandle,
+                    displayName = resolvedName,
+                    dob = resolvedDob,
                     email = email,
                     emailVerified = emailVerified
                 )

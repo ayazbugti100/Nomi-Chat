@@ -66,4 +66,8 @@ val BadgeBlockedBg = Color(0xFFFDE2E1)
 val BadgeBlockedText = Color(0xFFB42318)
 val DangerRed = Color(0xFFD92D20)
 
+// QR Code Screen & Profile QR Button
+val QrButtonBlack = Color(0xFF000000)
+val QrScannerScrim = Color(0xA6000000)
+
 

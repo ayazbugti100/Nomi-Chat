@@ -1578,7 +1578,9 @@ class LocalAuthStore(val context: Context) {
         phone: String,
         threadType: String,
         peerUid: String = "",
-        isRegisteredPeer: Boolean = false
+        isRegisteredPeer: Boolean = false,
+        peerPhotoDataOverride: String? = null,
+        peerBioOverride: String = ""
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             mutex.withLock {
@@ -1603,40 +1605,64 @@ class LocalAuthStore(val context: Context) {
                 val peerAccountStatus: String
 
                 if (validType == "chat") {
-                    cleanHandle = NomiChatRepository.exactUsernameOrNull(contactUsername)
+                    cleanHandle = NomiChatRepository.parseProfileLookupInput(contactUsername)?.username
+                        ?.takeIf { it.isNotBlank() }
+                        ?: NomiChatRepository.exactUsernameOrNull(contactUsername)
                         ?: throw IllegalStateException("Account Not Found")
                     val retired = readRetiredUsernamesUnlocked()
                     if (retired.contains(cleanHandle)) {
                         throw IllegalStateException("Account Not Found")
                     }
                     val foundKey = findAccountKeyByUsernameUnlocked(root, cleanHandle)
-                        ?: throw IllegalStateException("Account Not Found")
-                    if (foundKey == accountKey) {
-                        throw IllegalStateException("You cannot add your own username.")
-                    }
-                    val candidateObj = root.optJSONObject(foundKey)
-                    if (candidateObj == null ||
-                        !candidateObj.optString("username", foundKey).equals(cleanHandle, ignoreCase = true)
-                    ) {
+                    if (foundKey != null) {
+                        if (foundKey == accountKey) {
+                            throw IllegalStateException("You cannot add your own username.")
+                        }
+                        val candidateObj = root.optJSONObject(foundKey)
+                        if (candidateObj == null ||
+                            !candidateObj.optString("username", foundKey).equals(cleanHandle, ignoreCase = true)
+                        ) {
+                            throw IllegalStateException("Account Not Found")
+                        }
+                        resolvedPeerUid = foundKey
+                        resolvedIsPeer = true
+                        val registeredPeerDisplayName = candidateObj.optString("displayName").trim()
+                        peerAccountStatus = candidateObj.optString("accountStatus", "active")
+                        peerOnline = candidateObj.optBoolean("showOnlineStatus", true) &&
+                            candidateObj.optBoolean("online", false) &&
+                            peerAccountStatus != "banned"
+                        val viewerHandle = account.optString("username", usernameKey)
+                        val visible = canAccountShowProfileTo(candidateObj, usernameKey, viewerHandle)
+                        peerBio = if (visible) {
+                            candidateObj.optString("bio", "").ifBlank { peerBioOverride }.take(200)
+                        } else ""
+                        peerPhotoData = if (visible && !candidateObj.isNull("photoData")) {
+                            candidateObj.optString("photoData").takeIf { it.isNotBlank() } ?: peerPhotoDataOverride
+                        } else if (visible) {
+                            peerPhotoDataOverride?.takeIf { it.isNotBlank() }
+                        } else null
+                        peerBannerData = if (visible && !candidateObj.isNull("bannerData")) {
+                            candidateObj.optString("bannerData").takeIf { it.isNotBlank() }
+                        } else null
+                        finalName = registeredPeerDisplayName.ifBlank { name.trim() }.ifBlank { cleanHandle }.take(60)
+                    } else if (isRegisteredPeer && peerUid.isNotBlank()) {
+                        val selfHandle = account.optString("username", usernameKey)
+                        if (peerUid == accountKey ||
+                            (selfHandle.isNotBlank() && selfHandle.equals(cleanHandle, ignoreCase = true))
+                        ) {
+                            throw IllegalStateException("You cannot add your own username.")
+                        }
+                        resolvedPeerUid = peerUid.trim()
+                        resolvedIsPeer = true
+                        peerAccountStatus = "active"
+                        peerOnline = false
+                        peerBio = peerBioOverride.trim().take(200)
+                        peerPhotoData = peerPhotoDataOverride?.takeIf { it.isNotBlank() }
+                        peerBannerData = null
+                        finalName = name.trim().ifBlank { cleanHandle }.take(60)
+                    } else {
                         throw IllegalStateException("Account Not Found")
                     }
-                    resolvedPeerUid = foundKey
-                    resolvedIsPeer = true
-                    val registeredPeerDisplayName = candidateObj.optString("displayName").trim()
-                    peerAccountStatus = candidateObj.optString("accountStatus", "active")
-                    peerOnline = candidateObj.optBoolean("showOnlineStatus", true) &&
-                        candidateObj.optBoolean("online", false) &&
-                        peerAccountStatus != "banned"
-                    val viewerHandle = account.optString("username", usernameKey)
-                    val visible = canAccountShowProfileTo(candidateObj, usernameKey, viewerHandle)
-                    peerBio = if (visible) candidateObj.optString("bio", "").take(200) else ""
-                    peerPhotoData = if (visible && !candidateObj.isNull("photoData")) {
-                        candidateObj.optString("photoData").takeIf { it.isNotBlank() }
-                    } else null
-                    peerBannerData = if (visible && !candidateObj.isNull("bannerData")) {
-                        candidateObj.optString("bannerData").takeIf { it.isNotBlank() }
-                    } else null
-                    finalName = registeredPeerDisplayName.ifBlank { cleanHandle }.take(60)
                 } else {
                     cleanHandle = NomiChatRepository.normalizeUsername(rawHandle.ifBlank { name })
                         .ifBlank { "nomigroup" }.take(40)
@@ -3394,6 +3420,173 @@ class LocalAuthStore(val context: Context) {
         }
     }
 
+    suspend fun exportAccountSnapshot(identifier: String): JSONObject? = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val root = readRootUnlocked()
+            val key = findAccountKeyByUsernameUnlocked(root, identifier) ?: return@withLock null
+            val obj = root.optJSONObject(key) ?: return@withLock null
+            JSONObject(obj.toString())
+        }
+    }
+
+    suspend fun rollbackAccountByUsername(usernameInput: String) = withContext(Dispatchers.IO) {
+        val cleanHandle = NomiChatRepository.normalizeUsername(usernameInput).take(40)
+        if (cleanHandle.isBlank()) return@withContext
+        mutex.withLock {
+            val root = readRootUnlocked()
+            val key = findAccountKeyByUsernameUnlocked(root, cleanHandle) ?: return@withLock
+            root.remove(key)
+            writeRootUnlocked(root)
+        }
+    }
+
+    suspend fun restoreAccountFromRemoteSnapshot(
+        payload: JSONObject,
+        rawPasswordFallback: String? = null
+    ): LocalAuthOutcome = withContext(Dispatchers.IO) {
+        val accountObj = payload.optJSONObject("account") ?: payload
+        val profileObj = accountObj.optJSONObject("profile") ?: payload.optJSONObject("profile")
+
+        val rawHandle = accountObj.optCleanString("username")
+            .ifBlank { profileObj?.optCleanString("username").orEmpty() }
+            .ifBlank { payload.optCleanString("username") }
+        val cleanHandle = NomiChatRepository.normalizeUsername(rawHandle).take(40)
+        val rawUid = accountObj.optCleanString("userId")
+            .ifBlank { profileObj?.optCleanString("userId").orEmpty() }
+            .ifBlank { payload.optCleanString("userId") }
+            .ifBlank { cleanHandle }
+
+        if (cleanHandle.isBlank() && rawUid.isBlank()) {
+            return@withContext LocalAuthOutcome.Error("Account Not Found")
+        }
+
+        val resolvedKey = mutex.withLock {
+            val root = readRootUnlocked()
+            val existingKey = findAccountKeyByUsernameUnlocked(root, cleanHandle)
+                ?: findAccountKeyByUsernameUnlocked(root, rawUid)
+            val targetKey = existingKey ?: cleanHandle.ifBlank { rawUid }
+            val current = root.optJSONObject(targetKey) ?: JSONObject()
+
+            val displayName = accountObj.optCleanString("displayName")
+                .ifBlank { profileObj?.optCleanString("displayName").orEmpty() }
+                .ifBlank { current.optCleanString("displayName") }
+                .ifBlank { cleanHandle }
+            val dob = accountObj.optCleanString("dob")
+                .ifBlank { profileObj?.optCleanString("dob").orEmpty() }
+                .ifBlank { current.optCleanString("dob", "2000-01-01") }
+            val bio = accountObj.optCleanString("bio")
+                .ifBlank { profileObj?.optCleanString("bio").orEmpty() }
+                .ifBlank { current.optCleanString("bio", "Dream Big... 💚") }
+            val email = accountObj.optCleanString("email")
+                .ifBlank { profileObj?.optCleanString("email").orEmpty() }
+                .ifBlank { current.optCleanString("email") }
+            val provider = accountObj.optCleanString("provider")
+                .ifBlank { current.optCleanString("provider", "username") }
+            val status = accountObj.optCleanString("accountStatus")
+                .ifBlank { profileObj?.optCleanString("accountStatus").orEmpty() }
+                .ifBlank { current.optCleanString("accountStatus", "active") }
+            val bannedByAdmin = accountObj.optBoolean("bannedByAdmin", false) ||
+                (profileObj?.optBoolean("bannedByAdmin", false) == true)
+
+            var salt = accountObj.optCleanString("passwordSalt")
+                .ifBlank { current.optCleanString("passwordSalt") }
+            var hash = accountObj.optCleanString("passwordHash")
+                .ifBlank { current.optCleanString("passwordHash") }
+            if ((salt.isBlank() || hash.isBlank()) && !rawPasswordFallback.isNullOrEmpty()) {
+                salt = PasswordHasher.generateSalt()
+                hash = PasswordHasher.hashPassword(rawPasswordFallback, salt)
+            }
+
+            current.put("userId", rawUid.ifBlank { targetKey })
+            current.put("username", cleanHandle.ifBlank { targetKey })
+            current.put("displayName", displayName)
+            current.put("dob", dob)
+            current.put("bio", bio)
+            if (email.isNotBlank()) current.put("email", email)
+            current.put("provider", provider)
+            if (salt.isNotBlank()) current.put("passwordSalt", salt)
+            if (hash.isNotBlank()) current.put("passwordHash", hash)
+            current.put("accountStatus", status)
+            current.put("bannedByAdmin", bannedByAdmin)
+            current.put("online", true)
+            current.put(
+                "showOnlineStatus",
+                accountObj.optBoolean(
+                    "showOnlineStatus",
+                    profileObj?.optBoolean("showOnlineStatus", current.optBoolean("showOnlineStatus", true)) ?: true
+                )
+            )
+            current.put(
+                "verified",
+                accountObj.optBoolean(
+                    "verified",
+                    profileObj?.optBoolean("verified", current.optBoolean("verified", false)) ?: false
+                )
+            )
+            val photoData = accountObj.optNullableCleanString("photoData")
+                ?: profileObj?.optNullableCleanString("photoData")
+                ?: current.optNullableCleanString("photoData")
+            current.put("photoData", photoData ?: JSONObject.NULL)
+            val bannerData = accountObj.optNullableCleanString("bannerData")
+                ?: profileObj?.optNullableCleanString("bannerData")
+                ?: current.optNullableCleanString("bannerData")
+            current.put("bannerData", bannerData ?: JSONObject.NULL)
+
+            val remoteSettings = accountObj.optJSONObject("settings") ?: payload.optJSONObject("settings")
+            if (remoteSettings != null) {
+                current.put("settings", JSONObject(remoteSettings.toString()))
+            } else if (!current.has("settings")) {
+                current.put(
+                    "settings",
+                    JSONObject().apply {
+                        put("themeMode", ThemeMode.LIGHT.name)
+                        put("notificationsEnabled", true)
+                        put("smartAiEnabled", true)
+                        put("appLockPinHash", "")
+                    }
+                )
+            }
+            if (!current.has("contacts")) current.put("contacts", JSONArray())
+            if (!current.has("messages")) current.put("messages", JSONObject())
+            if (!current.has("stories")) current.put("stories", JSONArray())
+            if (!current.has("deletedIds")) current.put("deletedIds", JSONArray())
+            current.put("updatedAtSec", System.currentTimeMillis() / 1000L)
+
+            if (cleanHandle.isNotBlank() && status != "banned" && !bannedByAdmin) {
+                unretireUsernameUnlocked(cleanHandle)
+            }
+            root.put(targetKey, current)
+            writeRootUnlocked(root)
+
+            if (status == "banned" || bannedByAdmin) {
+                return@withContext LocalAuthOutcome.Banned("Your ID is banned")
+            }
+            targetKey
+        }
+
+        // Merge any remote contacts/messages/stories snapshot if present
+        val syncSnapshotPayload = JSONObject().apply {
+            (accountObj.optJSONObject("profile") ?: profileObj)?.let { put("profile", it) }
+            (accountObj.optJSONArray("contacts") ?: payload.optJSONArray("contacts"))?.let { put("contacts", it) }
+            (accountObj.optJSONObject("messages") ?: payload.optJSONObject("messages"))?.let { put("messages", it) }
+        }
+        if (syncSnapshotPayload.length() > 0) {
+            applyRemoteFullSyncSnapshot(resolvedKey, syncSnapshotPayload)
+        }
+        (accountObj.optJSONArray("stories") ?: payload.optJSONArray("stories"))?.let { storiesArr ->
+            mutex.withLock {
+                val root = readRootUnlocked()
+                val acc = root.optJSONObject(resolvedKey)
+                if (acc != null && storiesArr.length() > 0) {
+                    acc.put("stories", storiesArr)
+                    root.put(resolvedKey, acc)
+                    writeRootUnlocked(root, notifyProfile = false, notifyContacts = false, notifyMessages = false, notifyStories = true)
+                }
+            }
+        }
+        LocalAuthOutcome.Success(resolvedKey)
+    }
+
     suspend fun getThreadSnapshot(userKey: String, contactId: String): ChatThread? = withContext(Dispatchers.IO) {
         mutex.withLock {
             val root = readRootUnlocked()
@@ -3910,6 +4103,162 @@ class LocalAuthStore(val context: Context) {
                     notifyStories = profileModified
                 )
             }
+        }
+    }
+
+    suspend fun applyRemoteContactAdd(
+        activeUserId: String,
+        payload: JSONObject
+    ) = withContext(Dispatchers.IO) {
+        val threadType = payload.optCleanString("threadType", "chat").ifBlank { "chat" }
+        if (threadType != "chat") return@withContext
+
+        val senderId = payload.optCleanString("senderUserId")
+            .ifBlank { payload.optCleanString("userId") }
+            .ifBlank { payload.optCleanString("from") }
+        val senderHandle = NomiChatRepository.normalizeUsername(
+            payload.optCleanString("senderUsername")
+                .ifBlank { payload.optCleanString("from") }
+        )
+        val targetUid = payload.optCleanString("recipientUserId")
+            .ifBlank { payload.optCleanString("peerUid") }
+            .ifBlank { payload.optCleanString("to") }
+            .ifBlank { payload.optCleanString("target") }
+        val targetHandle = NomiChatRepository.normalizeUsername(
+            payload.optCleanString("recipientUsername")
+                .ifBlank { payload.optCleanString("username") }
+                .ifBlank { payload.optCleanString("recipient") }
+        )
+
+        mutex.withLock {
+            val root = readRootUnlocked()
+            val ownerKey = findAccountKeyByUsernameUnlocked(root, activeUserId) ?: return@withLock
+            val ownerAcc = root.optJSONObject(ownerKey) ?: return@withLock
+            val ownerUid = ownerAcc.optString("userId", ownerKey).ifBlank { ownerKey }
+            val ownerHandle = NomiChatRepository.normalizeUsername(ownerAcc.optString("username", ownerKey))
+
+            val isSenderSelf = (senderId.isNotBlank() && (senderId == ownerKey || senderId == ownerUid)) ||
+                (senderHandle.isNotBlank() && ownerHandle.isNotBlank() && senderHandle == ownerHandle)
+            val isRecipientSelf = (targetUid.isNotBlank() && (targetUid == ownerKey || targetUid == ownerUid)) ||
+                (targetHandle.isNotBlank() && ownerHandle.isNotBlank() && targetHandle == ownerHandle)
+
+            val peerUid: String
+            val peerHandle: String
+            val peerName: String
+            val peerBio: String
+            val peerPhoto: String?
+
+            when {
+                isRecipientSelf && !isSenderSelf -> {
+                    peerUid = senderId
+                    peerHandle = senderHandle.ifBlank { NomiChatRepository.normalizeUsername(senderId) }
+                    peerName = payload.optCleanString("senderDisplayName", peerHandle).ifBlank { peerHandle }
+                    peerBio = payload.optCleanString("senderBio", "")
+                    peerPhoto = payload.optNullableCleanString("senderPhotoData")
+                }
+                isSenderSelf && !isRecipientSelf -> {
+                    peerUid = targetUid
+                    peerHandle = targetHandle.ifBlank { NomiChatRepository.normalizeUsername(targetUid) }
+                    peerName = payload.optCleanString("name", peerHandle).ifBlank { peerHandle }
+                    peerBio = payload.optCleanString("peerBio", "")
+                    peerPhoto = payload.optNullableCleanString("peerPhotoData")
+                }
+                else -> return@withLock
+            }
+
+            if (peerHandle.isBlank() && peerUid.isBlank()) return@withLock
+            if ((peerUid.isNotBlank() && (peerUid == ownerKey || peerUid == ownerUid)) ||
+                (peerHandle.isNotBlank() && peerHandle == ownerHandle)
+            ) {
+                return@withLock
+            }
+
+            val contacts = ownerAcc.optJSONArray("contacts") ?: JSONArray()
+            val nowSec = System.currentTimeMillis() / 1000L
+            var matchedIndex = -1
+            for (i in 0 until contacts.length()) {
+                val c = contacts.optJSONObject(i) ?: continue
+                if (c.optString("threadType", "chat") != "chat") continue
+                val cHandle = NomiChatRepository.normalizeUsername(c.optString("username", ""))
+                val cPeer = c.optString("peerUid", "")
+                if ((peerUid.isNotBlank() && cPeer == peerUid) ||
+                    (peerHandle.isNotBlank() && cHandle == peerHandle)
+                ) {
+                    matchedIndex = i
+                    break
+                }
+            }
+
+            val contactId: String
+            if (matchedIndex >= 0) {
+                val existing = contacts.optJSONObject(matchedIndex) ?: return@withLock
+                contactId = existing.optString("id")
+                if (!existing.optBoolean("customRenamed", false) && peerName.isNotBlank()) {
+                    existing.put("name", peerName.take(60))
+                }
+                if (peerHandle.isNotBlank()) existing.put("username", peerHandle)
+                if (peerUid.isNotBlank()) existing.put("peerUid", peerUid)
+                existing.put("isRegisteredPeer", true)
+                if (peerBio.isNotBlank()) existing.put("bio", peerBio.take(200))
+                if (!peerPhoto.isNullOrBlank()) existing.put("photoData", peerPhoto)
+                existing.put("updatedAtSec", nowSec)
+            } else {
+                contactId = "c_${UUID.randomUUID().toString().take(8)}"
+                val updatedContacts = JSONArray()
+                updatedContacts.put(
+                    JSONObject().apply {
+                        put("id", contactId)
+                        put("userId", ownerKey)
+                        put("name", peerName.ifBlank { peerHandle }.take(60))
+                        put("username", peerHandle)
+                        put("phone", if (peerHandle.isNotBlank()) "@$peerHandle" else "")
+                        put("threadType", "chat")
+                        put("bio", peerBio.take(200))
+                        if (!peerPhoto.isNullOrBlank()) put("photoData", peerPhoto) else put("photoData", JSONObject.NULL)
+                        put("bannerData", JSONObject.NULL)
+                        put("online", true)
+                        put("typing", false)
+                        put("unreadCount", 0L)
+                        put("lastMessageText", "")
+                        put("lastMessageFromMe", false)
+                        put("lastMessageTimeLabel", "")
+                        put("hasCallHistory", false)
+                        put("lastCallDirection", "")
+                        put("lastCallTimeLabel", "")
+                        put("lastCallAtSec", 0L)
+                        put("pinned", false)
+                        put("locked", false)
+                        put("blocked", false)
+                        put("archived", false)
+                        put("peerUid", peerUid)
+                        put("isRegisteredPeer", true)
+                        put("accountStatus", "active")
+                        put("reportCount", 0L)
+                        put("reportedBy", JSONArray())
+                        put("createdAtSec", nowSec)
+                        put("updatedAtSec", nowSec)
+                    }
+                )
+                for (i in 0 until contacts.length()) {
+                    contacts.optJSONObject(i)?.let { updatedContacts.put(it) }
+                }
+                ownerAcc.put("contacts", updatedContacts)
+                val messagesObj = ownerAcc.optJSONObject("messages") ?: JSONObject()
+                if (!messagesObj.has(contactId)) {
+                    messagesObj.put(contactId, JSONArray())
+                }
+                ownerAcc.put("messages", messagesObj)
+            }
+
+            consolidateDuplicateChatThreadsUnlocked(root, ownerKey, ownerAcc)
+            root.put(ownerKey, ownerAcc)
+            writeRootUnlocked(
+                root = root,
+                notifyProfile = false,
+                notifyContacts = true,
+                notifyMessages = true,
+                notifyStories = false
+            )
         }
     }
 
@@ -4701,8 +5050,20 @@ class LocalNomiRepository(private val store: LocalAuthStore) : NomiDataSource {
         phone: String,
         threadType: String,
         peerUid: String,
-        isRegisteredPeer: Boolean
-    ): Result<String> = store.addContact(userId, name, username, phone, threadType, peerUid, isRegisteredPeer)
+        isRegisteredPeer: Boolean,
+        peerPhotoData: String?,
+        peerBio: String
+    ): Result<String> = store.addContact(
+        usernameKey = userId,
+        name = name,
+        contactUsername = username,
+        phone = phone,
+        threadType = threadType,
+        peerUid = peerUid,
+        isRegisteredPeer = isRegisteredPeer,
+        peerPhotoDataOverride = peerPhotoData,
+        peerBioOverride = peerBio
+    )
 
     override suspend fun setContactTyping(
         userId: String,

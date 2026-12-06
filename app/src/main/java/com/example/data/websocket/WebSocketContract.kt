@@ -13,6 +13,11 @@ enum class WsConnectionState(val label: String) {
 
 object WsEventType {
     const val AUTH_RESUME = "auth_resume"
+    const val AUTH_REGISTER = "auth_register"
+    const val AUTH_LOGIN = "auth_login"
+    const val AUTH_GOOGLE = "auth_google"
+    const val AUTH_RESULT = "auth_result"
+    const val ACCOUNT_BACKUP = "account_backup"
     const val SYNC_REQUEST = "sync_request"
     const val SYNC_SNAPSHOT = "sync_snapshot"
 
@@ -167,10 +172,16 @@ data class WsEnvelope(
                     "read", "receipt", "message_receipt" -> WsEventType.MESSAGE_RECEIPT
                     "typing", "typing_status" -> WsEventType.TYPING_STATUS
                     "presence", "user_presence", "status" -> WsEventType.USER_PRESENCE
+                    "contact_add", "add_contact", "friend_add" -> WsEventType.CONTACT_ADD
                     "story", "story_post" -> WsEventType.STORY_POST
                     "story_view", "view_story" -> WsEventType.STORY_VIEW
                     "story_react", "react_story" -> WsEventType.STORY_REACT
                     "auth", "auth_resume", "authenticated" -> WsEventType.AUTH_RESUME
+                    "auth_register", "register", "signup" -> WsEventType.AUTH_REGISTER
+                    "auth_login", "login", "authenticate" -> WsEventType.AUTH_LOGIN
+                    "auth_google", "google_auth" -> WsEventType.AUTH_GOOGLE
+                    "auth_result", "login_result", "register_result", "auth_response" -> WsEventType.AUTH_RESULT
+                    "account_backup", "account_sync", "full_backup" -> WsEventType.ACCOUNT_BACKUP
                     "sync", "sync_request" -> WsEventType.SYNC_REQUEST
                     "snapshot", "sync_snapshot" -> WsEventType.SYNC_SNAPSHOT
                     "call_invite", "webrtc_invite", "incoming_call", "start_call" -> WsEventType.CALL_INVITE

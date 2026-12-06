@@ -141,7 +141,9 @@ interface NomiDataSource {
         phone: String,
         threadType: String = "chat",
         peerUid: String = "",
-        isRegisteredPeer: Boolean = false
+        isRegisteredPeer: Boolean = false,
+        peerPhotoData: String? = null,
+        peerBio: String = ""
     ): Result<String>
 
     suspend fun setContactTyping(

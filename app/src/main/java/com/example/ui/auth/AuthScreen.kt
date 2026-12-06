@@ -1,16 +1,19 @@
 package com.example.ui.auth
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -20,15 +23,14 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.AlternateEmail
 import androidx.compose.material.icons.filled.Cake
-import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Person
@@ -45,12 +47,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -62,23 +61,25 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.credentials.CredentialManager
-import coil.compose.AsyncImage
-import coil.request.ImageRequest
 import com.example.R
 import com.example.data.ai.BanAppealAiEvaluation
 import com.example.data.ai.SmartReplyRepository
@@ -89,24 +90,14 @@ import com.example.data.repository.NomiChatRepository
 import com.example.data.security.PasswordHasher
 import com.example.data.security.PendingAuthCredentials
 import com.example.data.websocket.NeonWebSocketManager
-import com.example.ui.components.EmeraldWaveHeader
 import com.example.ui.components.USERNAME_CHAR_REGEX
 import com.example.ui.components.USERNAME_FORMAT_REGEX
 import com.example.ui.components.UsernameValidationMessage
 import com.example.ui.components.handleUsernameInput
 import com.example.ui.components.sanitizeUsernameInput
 import com.example.ui.screens.BanAppealSubmissionCard
-import com.example.ui.theme.EmeraldBright
-import com.example.ui.theme.EmeraldDark
-import com.example.ui.theme.EmeraldDeep
-import com.example.ui.theme.EmeraldMid
 import com.example.ui.theme.ErrorContainerLight
 import com.example.ui.theme.ErrorRed
-import com.example.ui.theme.LoginGreenEnd
-import com.example.ui.theme.LoginGreenStart
-import com.example.ui.theme.LoginInputBorder
-import com.example.ui.theme.LoginLabelDark
-import com.example.ui.theme.MintLight
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -144,9 +135,9 @@ fun AuthScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val credentialManager = remember(context) { CredentialManager.create(context) }
     val localAuthStore = remember(context) { LocalAuthStore(context.applicationContext) }
     val wsManager = remember(context) { NeonWebSocketManager.getInstance(context.applicationContext) }
+    val credentialManager = remember(context) { CredentialManager.create(context) }
     val smartReplyRepository = remember { SmartReplyRepository() }
 
     var activeTab by remember(initialIsLoginTab) {
@@ -165,6 +156,7 @@ fun AuthScreen(
     var showLoginPassword by remember { mutableStateOf(false) }
 
     var isLoading by remember { mutableStateOf(false) }
+    var isGoogleLoading by remember { mutableStateOf(false) }
     var errorMessage by remember(initialErrorMessage) { mutableStateOf(initialErrorMessage) }
     var showDatePicker by remember { mutableStateOf(false) }
     var signUpInvalidCharWarning by remember { mutableStateOf(false) }
@@ -191,543 +183,320 @@ fun AuthScreen(
         submittedAppealEval = null
     }
 
-
-
-    Box(
+    Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background),
-        contentAlignment = Alignment.TopCenter
+            .background(Color(0xFFEEF2F0))
     ) {
-        Column(
+        // Clean Green Header (No Dark Banner)
+        Box(
             modifier = Modifier
-                .fillMaxSize()
-                .widthIn(max = 600.dp)
-                .verticalScroll(rememberScrollState())
-                .imePadding()
+                .fillMaxWidth()
+                .background(
+                    brush = Brush.linearGradient(
+                        colors = listOf(Color(0xFF0D5C36), Color(0xFF16A35B))
+                    )
+                )
+                .statusBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 18.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = "Neon Chat",
+                fontSize = 25.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 0.4.sp,
+                color = Color.White
+            )
+        }
+
+        // Dead-center authentication card (vertically and horizontally balanced)
+        BoxWithConstraints(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
                 .navigationBarsPadding()
         ) {
-            EmeraldWaveHeader(
-                modifier = Modifier.fillMaxWidth()
+            val viewportHeight = maxHeight
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .imePadding(),
+                horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .statusBarsPadding()
-                        .padding(horizontal = 24.dp, vertical = 22.dp),
+                        .heightIn(min = viewportHeight)
+                        .padding(horizontal = 16.dp, vertical = 20.dp),
+                    verticalArrangement = Arrangement.Center,
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(58.dp)
-                            .clip(RoundedCornerShape(18.dp))
-                            .background(Color.White.copy(alpha = 0.2f)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.Chat,
-                            contentDescription = "Neon Chat Logo",
-                            tint = Color.White,
-                            modifier = Modifier.size(30.dp)
-                        )
-                    }
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Text(
-                        text = stringResource(R.string.app_name),
-                        style = MaterialTheme.typography.headlineMedium,
-                        color = Color.White
-                    )
-                    Spacer(modifier = Modifier.height(14.dp))
-                    val heroRequest = remember(context) {
-                        ImageRequest.Builder(context)
-                            .data(R.drawable.img_auth_hero)
-                            .crossfade(true)
-                            .build()
-                    }
-                    AsyncImage(
-                        model = heroRequest,
-                        contentDescription = "Neon Chat glass messaging artwork",
+                    Surface(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(128.dp)
-                            .clip(RoundedCornerShape(20.dp)),
-                        contentScale = ContentScale.Crop
-                    )
-                }
-            }
-
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp)
-                    .padding(top = 16.dp, bottom = 24.dp),
-                shape = RoundedCornerShape(24.dp),
-                color = MaterialTheme.colorScheme.surface,
-                tonalElevation = 2.dp,
-                shadowElevation = 6.dp
-            ) {
-                Column(
-                    modifier = Modifier.padding(20.dp),
-                    verticalArrangement = Arrangement.spacedBy(13.dp)
-                ) {
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant,
-                        modifier = Modifier.fillMaxWidth()
+                            .widthIn(max = 400.dp),
+                        shape = RoundedCornerShape(26.dp),
+                        color = Color(0xFFF4F7F5),
+                        shadowElevation = 12.dp,
+                        border = BorderStroke(1.dp, Color.White)
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        Column(
+                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 22.dp)
                         ) {
-                            AuthModeSegment(
-                                label = "Sign Up",
-                                selected = activeTab == AuthTab.SIGN_UP,
-                                testTag = "auth_tab_signup",
-                                modifier = Modifier.weight(1f),
-                                onClick = {
-                                    activeTab = AuthTab.SIGN_UP
-                                    PendingAuthCredentials.clear()
-                                    clearError()
-                                }
-                            )
-                            AuthModeSegment(
-                                label = "Returning Login",
-                                selected = activeTab == AuthTab.LOGIN,
-                                testTag = "auth_tab_login",
-                                modifier = Modifier.weight(1f),
-                                onClick = {
-                                    activeTab = AuthTab.LOGIN
-                                    PendingAuthCredentials.clear()
-                                    clearError()
-                                }
-                            )
-                        }
+                            // Tab Switcher (Sign Up / Returning Login)
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = Color(0xFFE9EFEC),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 18.dp)
+                            ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(4.dp)
+                    ) {
+                        AuthTabButton(
+                            label = "Sign Up",
+                            selected = activeTab == AuthTab.SIGN_UP,
+                            modifier = Modifier.weight(1f),
+                            testTag = "auth_tab_signup",
+                            onClick = {
+                                activeTab = AuthTab.SIGN_UP
+                                PendingAuthCredentials.clear()
+                                clearError()
+                            }
+                        )
+                        AuthTabButton(
+                            label = "Returning Login",
+                            selected = activeTab == AuthTab.LOGIN,
+                            modifier = Modifier.weight(1f),
+                            testTag = "auth_tab_login",
+                            onClick = {
+                                activeTab = AuthTab.LOGIN
+                                PendingAuthCredentials.clear()
+                                clearError()
+                            }
+                        )
                     }
+                }
 
-                    if (activeTab == AuthTab.SIGN_UP) {
-                        OutlinedTextField(
-                            value = displayName,
-                            onValueChange = {
-                                displayName = it
-                                clearError()
-                            },
-                            label = { Text("Full Name") },
-                            placeholder = { Text("Enter your full name") },
-                            leadingIcon = {
-                                Icon(Icons.Default.Person, contentDescription = null, tint = EmeraldMid)
-                            },
-                            singleLine = true,
-                            shape = RoundedCornerShape(14.dp),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = EmeraldMid,
-                                unfocusedBorderColor = MaterialTheme.colorScheme.outline
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("auth_display_name_input")
-                        )
+                if (activeTab == AuthTab.SIGN_UP) {
+                    NeonAuthInputField(
+                        value = displayName,
+                        onValueChange = {
+                            displayName = it
+                            clearError()
+                        },
+                        placeholder = "Full Name",
+                        leadingIcon = Icons.Default.Person,
+                        testTag = "auth_display_name_input"
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
 
-                        val cleanSignUpUser = username.removePrefix("@")
-                        val isSignUpUserLengthValid = cleanSignUpUser.length in 2..40
-                        val isSignUpUserFormatValid = cleanSignUpUser.matches(USERNAME_CHAR_REGEX)
-                        val hasSignUpUsernameError = errorMessage != null && (errorMessage!!.contains("username", ignoreCase = true) || errorMessage!!.contains("taken", ignoreCase = true))
-                        val isSignUpUserValid = cleanSignUpUser.isNotEmpty() && isSignUpUserLengthValid && isSignUpUserFormatValid && !hasSignUpUsernameError && !signUpInvalidCharWarning
-                        val isSignUpUserInvalid = hasSignUpUsernameError || signUpInvalidCharWarning || (cleanSignUpUser.isNotEmpty() && (!isSignUpUserLengthValid || !isSignUpUserFormatValid))
+                    val cleanSignUpUser = username.removePrefix("@")
+                    val isSignUpUserLengthValid = cleanSignUpUser.length in 2..40
+                    val isSignUpUserFormatValid = cleanSignUpUser.matches(USERNAME_CHAR_REGEX)
+                    val hasSignUpUsernameError = errorMessage != null && (errorMessage!!.contains("username", ignoreCase = true) || errorMessage!!.contains("taken", ignoreCase = true))
+                    val isSignUpUserValid = cleanSignUpUser.isNotEmpty() && isSignUpUserLengthValid && isSignUpUserFormatValid && !hasSignUpUsernameError && !signUpInvalidCharWarning
+                    val isSignUpUserInvalid = hasSignUpUsernameError || signUpInvalidCharWarning || (cleanSignUpUser.isNotEmpty() && (!isSignUpUserLengthValid || !isSignUpUserFormatValid))
 
-                        val signUpUserBorderColor = when {
-                            isSignUpUserInvalid -> ErrorRed
-                            isSignUpUserValid -> Color(0xFF16A34A)
-                            else -> MaterialTheme.colorScheme.outline
-                        }
-
-                        OutlinedTextField(
-                            value = username,
-                            onValueChange = { raw ->
-                                val sanitized = handleUsernameInput(
-                                    raw = raw,
-                                    maxLength = 40
+                    NeonAuthInputField(
+                        value = username,
+                        onValueChange = { raw ->
+                            val sanitized = handleUsernameInput(raw = raw, maxLength = 40)
+                            username = sanitized.value
+                            signUpInvalidCharWarning = sanitized.hadDisallowedInput
+                            if (sanitized.hadDisallowedInput) {
+                                signUpShakeCount++
+                            }
+                            clearError()
+                        },
+                        placeholder = "Username (Unique)",
+                        leadingIcon = Icons.Default.AlternateEmail,
+                        trailingIcon = {
+                            if (isSignUpUserValid) {
+                                Icon(
+                                    imageVector = Icons.Default.CheckCircle,
+                                    contentDescription = "Valid username",
+                                    tint = Color(0xFF117A43),
+                                    modifier = Modifier.size(20.dp)
                                 )
-                                username = sanitized.value
-                                signUpInvalidCharWarning = sanitized.hadDisallowedInput
-                                if (sanitized.hadDisallowedInput) {
-                                    signUpShakeCount++
-                                }
-                                clearError()
-                            },
-                            label = { Text("Username (Unique)") },
-                            placeholder = { Text("Choose a unique username") },
-                            leadingIcon = {
-                                Icon(Icons.Default.AlternateEmail, contentDescription = null, tint = EmeraldMid)
-                            },
-                            trailingIcon = {
-                                if (isSignUpUserValid) {
-                                    Icon(
-                                        imageVector = Icons.Default.CheckCircle,
-                                        contentDescription = "Valid username",
-                                        tint = Color(0xFF16A34A),
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                } else if (isSignUpUserInvalid && (cleanSignUpUser.isNotEmpty() || signUpInvalidCharWarning)) {
-                                    Icon(
-                                        imageVector = Icons.Default.Cancel,
-                                        contentDescription = "Invalid username",
-                                        tint = ErrorRed,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                }
-                            },
-                            singleLine = true,
-                            isError = isSignUpUserInvalid,
-                            shape = RoundedCornerShape(14.dp),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = signUpUserBorderColor,
-                                unfocusedBorderColor = signUpUserBorderColor,
-                                errorBorderColor = ErrorRed,
-                                focusedLabelColor = if (isSignUpUserValid) Color(0xFF16A34A) else MaterialTheme.colorScheme.primary,
-                                cursorColor = EmeraldMid
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("auth_username_input")
-                        )
+                            } else if (isSignUpUserInvalid && (cleanSignUpUser.isNotEmpty() || signUpInvalidCharWarning)) {
+                                Icon(
+                                    imageVector = Icons.Default.Cancel,
+                                    contentDescription = "Invalid username",
+                                    tint = ErrorRed,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        },
+                        testTag = "auth_username_input"
+                    )
 
-                        val signUpUserMsg: String?
-                        val signUpUserIsError: Boolean
-                        val signUpUserIsSuccess: Boolean
-                        when {
-                            signUpInvalidCharWarning -> {
-                                signUpUserMsg = "Forbidden symbols detected! Username must be alphanumeric (letters, numbers, underscore only)."
-                                signUpUserIsError = true
-                                signUpUserIsSuccess = false
-                            }
-                            cleanSignUpUser.isNotEmpty() && !isSignUpUserLengthValid -> {
-                                signUpUserMsg = "Username must be 2–40 characters"
-                                signUpUserIsError = true
-                                signUpUserIsSuccess = false
-                            }
-                            cleanSignUpUser.isNotEmpty() && !isSignUpUserFormatValid -> {
-                                signUpUserMsg = "Forbidden symbols detected! Username must be alphanumeric (letters, numbers, underscore only)."
-                                signUpUserIsError = true
-                                signUpUserIsSuccess = false
-                            }
-                            isSignUpUserValid -> {
-                                signUpUserMsg = "Valid username format"
-                                signUpUserIsError = false
-                                signUpUserIsSuccess = true
-                            }
-                            else -> {
-                                signUpUserMsg = null
-                                signUpUserIsError = false
-                                signUpUserIsSuccess = false
-                            }
-                        }
-
+                    val signUpUserMsg: String? = when {
+                        signUpInvalidCharWarning -> "Forbidden symbols detected! Alphanumeric only."
+                        cleanSignUpUser.isNotEmpty() && !isSignUpUserLengthValid -> "Username must be 2–40 characters"
+                        cleanSignUpUser.isNotEmpty() && !isSignUpUserFormatValid -> "Forbidden symbols detected!"
+                        else -> null
+                    }
+                    if (signUpUserMsg != null) {
+                        Spacer(modifier = Modifier.height(6.dp))
                         UsernameValidationMessage(
                             message = signUpUserMsg,
-                            isError = signUpUserIsError,
-                            isSuccess = signUpUserIsSuccess,
+                            isError = true,
+                            isSuccess = false,
                             shakeTrigger = signUpShakeCount,
                             testTag = "username_message",
                             modifier = Modifier.fillMaxWidth()
                         )
-
-                        OutlinedTextField(
-                            value = dob,
-                            onValueChange = {
-                                dob = it.filter { ch -> ch.isDigit() || ch == '-' || ch == '/' }.take(12)
-                                clearError()
-                            },
-                            label = { Text("Date of Birth") },
-                            placeholder = { Text("YYYY-MM-DD") },
-                            leadingIcon = {
-                                Icon(Icons.Default.Cake, contentDescription = null, tint = EmeraldMid)
-                            },
-                            trailingIcon = {
-                                IconButton(
-                                    onClick = { showDatePicker = true },
-                                    modifier = Modifier.testTag("auth_dob_picker_button")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.CalendarMonth,
-                                        contentDescription = "Pick date of birth",
-                                        tint = EmeraldDark
-                                    )
-                                }
-                            },
-                            singleLine = true,
-                            shape = RoundedCornerShape(14.dp),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = EmeraldMid,
-                                unfocusedBorderColor = MaterialTheme.colorScheme.outline
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("auth_dob_input")
-                        )
-
-                        OutlinedTextField(
-                            value = signupPassword,
-                            onValueChange = {
-                                signupPassword = it
-                                clearError()
-                            },
-                            label = { Text("Password") },
-                            placeholder = { Text("Create a password") },
-                            leadingIcon = {
-                                Icon(Icons.Default.Lock, contentDescription = null, tint = EmeraldMid)
-                            },
-                            trailingIcon = {
-                                IconButton(
-                                    onClick = { showSignupPassword = !showSignupPassword },
-                                    modifier = Modifier.testTag("auth_signup_password_toggle")
-                                ) {
-                                    Icon(
-                                        imageVector = if (showSignupPassword) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                        contentDescription = if (showSignupPassword) "Hide password" else "Show password",
-                                        tint = EmeraldDark
-                                    )
-                                }
-                            },
-                            visualTransformation = if (showSignupPassword) {
-                                VisualTransformation.None
-                            } else {
-                                PasswordVisualTransformation()
-                            },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                            singleLine = true,
-                            shape = RoundedCornerShape(14.dp),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = EmeraldMid,
-                                unfocusedBorderColor = MaterialTheme.colorScheme.outline
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("auth_signup_password_input")
-                        )
-
-                        OutlinedTextField(
-                            value = signupRePassword,
-                            onValueChange = {
-                                signupRePassword = it
-                                clearError()
-                            },
-                            label = { Text("Re-enter Password") },
-                            placeholder = { Text("Re-enter your password") },
-                            leadingIcon = {
-                                Icon(Icons.Default.Lock, contentDescription = null, tint = EmeraldMid)
-                            },
-                            trailingIcon = {
-                                IconButton(
-                                    onClick = { showSignupRePassword = !showSignupRePassword },
-                                    modifier = Modifier.testTag("auth_signup_repassword_toggle")
-                                ) {
-                                    Icon(
-                                        imageVector = if (showSignupRePassword) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                        contentDescription = if (showSignupRePassword) "Hide password" else "Show password",
-                                        tint = EmeraldDark
-                                    )
-                                }
-                            },
-                            visualTransformation = if (showSignupRePassword) {
-                                VisualTransformation.None
-                            } else {
-                                PasswordVisualTransformation()
-                            },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                            singleLine = true,
-                            shape = RoundedCornerShape(14.dp),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = EmeraldMid,
-                                unfocusedBorderColor = MaterialTheme.colorScheme.outline
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("auth_signup_repassword_input")
-                        )
-                    } else {
-                        val loginLabelColor = if (MaterialTheme.colorScheme.surface.luminance() < 0.5f) {
-                            MaterialTheme.colorScheme.onSurface
-                        } else {
-                            LoginLabelDark
-                        }
-
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("auth_login_box")
-                        ) {
-                            Text(
-                                text = "Username",
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = loginLabelColor,
-                                modifier = Modifier.padding(bottom = 6.dp)
-                            )
-
-                            val cleanLoginId = loginIdentifier.removePrefix("@")
-                            val isLoginIdLengthValid = cleanLoginId.length in 2..40
-                            val isLoginIdFormatValid = cleanLoginId.matches(USERNAME_CHAR_REGEX)
-                            val hasLoginError = errorMessage != null && (errorMessage!!.contains("user", ignoreCase = true) || errorMessage!!.contains("found", ignoreCase = true))
-                            val isLoginIdValid = cleanLoginId.isNotEmpty() && isLoginIdLengthValid && isLoginIdFormatValid && !hasLoginError && !loginInvalidCharWarning
-                            val isLoginIdInvalid = hasLoginError || loginInvalidCharWarning || (cleanLoginId.isNotEmpty() && (!isLoginIdLengthValid || !isLoginIdFormatValid))
-
-                            val loginIdBorderColor = when {
-                                isLoginIdInvalid -> ErrorRed
-                                isLoginIdValid -> Color(0xFF16A34A)
-                                else -> LoginInputBorder
-                            }
-
-                            OutlinedTextField(
-                                value = loginIdentifier,
-                                onValueChange = { raw ->
-                                    val sanitized = sanitizeUsernameInput(
-                                        raw = raw,
-                                        maxLength = 40,
-                                        allowLeadingAt = true,
-                                        forceLowercase = true
-                                    )
-                                    loginIdentifier = sanitized.value
-                                    loginInvalidCharWarning = sanitized.hadDisallowedInput
-                                    if (sanitized.hadDisallowedInput) {
-                                        loginShakeCount++
-                                    }
-                                    clearError()
-                                },
-                                placeholder = { Text("Enter your username") },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Default.AlternateEmail,
-                                        contentDescription = null,
-                                        tint = if (isLoginIdValid) Color(0xFF16A34A) else LoginGreenStart
-                                    )
-                                },
-                                trailingIcon = {
-                                    if (isLoginIdValid) {
-                                        Icon(
-                                            imageVector = Icons.Default.CheckCircle,
-                                            contentDescription = "Valid identifier",
-                                            tint = Color(0xFF16A34A),
-                                            modifier = Modifier.size(20.dp)
-                                        )
-                                    } else if (isLoginIdInvalid && (cleanLoginId.isNotEmpty() || loginInvalidCharWarning)) {
-                                        Icon(
-                                            imageVector = Icons.Default.Cancel,
-                                            contentDescription = "Invalid identifier",
-                                            tint = ErrorRed,
-                                            modifier = Modifier.size(20.dp)
-                                        )
-                                    }
-                                },
-                                singleLine = true,
-                                isError = isLoginIdInvalid,
-                                shape = RoundedCornerShape(12.dp),
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedBorderColor = loginIdBorderColor,
-                                    unfocusedBorderColor = loginIdBorderColor,
-                                    errorBorderColor = ErrorRed,
-                                    cursorColor = LoginGreenStart
-                                ),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("auth_login_identifier_input")
-                            )
-
-                            val loginUserMsg: String?
-                            val loginUserIsError: Boolean
-                            val loginUserIsSuccess: Boolean
-                            when {
-                                loginInvalidCharWarning -> {
-                                    loginUserMsg = "No spaces or special characters allowed (letters, numbers, _, ., - only)"
-                                    loginUserIsError = true
-                                    loginUserIsSuccess = false
-                                }
-                                cleanLoginId.isNotEmpty() && !isLoginIdLengthValid -> {
-                                    loginUserMsg = "Username must be 2–40 characters"
-                                    loginUserIsError = true
-                                    loginUserIsSuccess = false
-                                }
-                                cleanLoginId.isNotEmpty() && !isLoginIdFormatValid -> {
-                                    loginUserMsg = "No spaces or special characters allowed (letters, numbers, _, ., - only)"
-                                    loginUserIsError = true
-                                    loginUserIsSuccess = false
-                                }
-                                isLoginIdValid -> {
-                                    loginUserMsg = "Valid format"
-                                    loginUserIsError = false
-                                    loginUserIsSuccess = true
-                                }
-                                else -> {
-                                    loginUserMsg = null
-                                    loginUserIsError = false
-                                    loginUserIsSuccess = false
-                                }
-                            }
-
-                            UsernameValidationMessage(
-                                message = loginUserMsg,
-                                isError = loginUserIsError,
-                                isSuccess = loginUserIsSuccess,
-                                shakeTrigger = loginShakeCount,
-                                testTag = "username_message",
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(top = 4.dp, bottom = 10.dp)
-                            )
-
-                            Text(
-                                text = "Password",
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = loginLabelColor,
-                                modifier = Modifier.padding(bottom = 6.dp)
-                            )
-
-                            OutlinedTextField(
-                                value = loginPassword,
-                                onValueChange = {
-                                    loginPassword = it
-                                    clearError()
-                                },
-                                placeholder = { Text("Enter your password") },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Default.Lock,
-                                        contentDescription = null,
-                                        tint = LoginGreenStart
-                                    )
-                                },
-                                trailingIcon = {
-                                    IconButton(
-                                        onClick = { showLoginPassword = !showLoginPassword },
-                                        modifier = Modifier.testTag("auth_login_password_toggle")
-                                    ) {
-                                        Icon(
-                                            imageVector = if (showLoginPassword) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                            contentDescription = if (showLoginPassword) "Hide password" else "Show password",
-                                            tint = LoginGreenStart
-                                        )
-                                    }
-                                },
-                                visualTransformation = if (showLoginPassword) {
-                                    VisualTransformation.None
-                                } else {
-                                    PasswordVisualTransformation()
-                                },
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                                singleLine = true,
-                                shape = RoundedCornerShape(12.dp),
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedBorderColor = LoginGreenStart,
-                                    unfocusedBorderColor = LoginInputBorder
-                                ),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("auth_login_password_input")
-                            )
-                        }
                     }
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    NeonAuthInputField(
+                        value = dob,
+                        onValueChange = {
+                            dob = it.filter { ch -> ch.isDigit() || ch == '-' || ch == '/' }.take(12)
+                            clearError()
+                        },
+                        placeholder = "Date of Birth",
+                        leadingIcon = Icons.Default.Cake,
+                        trailingIcon = {
+                            IconButton(
+                                onClick = { showDatePicker = true },
+                                modifier = Modifier.testTag("auth_dob_picker_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.DateRange,
+                                    contentDescription = "Pick Date of Birth",
+                                    tint = Color(0xFF117A43),
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        },
+                        testTag = "auth_dob_input"
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    NeonAuthInputField(
+                        value = signupPassword,
+                        onValueChange = {
+                            signupPassword = it
+                            clearError()
+                        },
+                        placeholder = "Password",
+                        leadingIcon = Icons.Default.Lock,
+                        isPassword = !showSignupPassword,
+                        trailingIcon = {
+                            IconButton(
+                                onClick = { showSignupPassword = !showSignupPassword },
+                                modifier = Modifier.testTag("auth_signup_password_toggle")
+                            ) {
+                                Icon(
+                                    imageVector = if (showSignupPassword) Icons.Default.Visibility else Icons.Default.VisibilityOff,
+                                    contentDescription = "Toggle password visibility",
+                                    tint = Color(0xFF117A43),
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        },
+                        testTag = "auth_signup_password_input"
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    NeonAuthInputField(
+                        value = signupRePassword,
+                        onValueChange = {
+                            signupRePassword = it
+                            clearError()
+                        },
+                        placeholder = "Re-enter Password",
+                        leadingIcon = Icons.Default.Lock,
+                        isPassword = !showSignupRePassword,
+                        trailingIcon = {
+                            IconButton(
+                                onClick = { showSignupRePassword = !showSignupRePassword },
+                                modifier = Modifier.testTag("auth_signup_repassword_toggle")
+                            ) {
+                                Icon(
+                                    imageVector = if (showSignupRePassword) Icons.Default.Visibility else Icons.Default.VisibilityOff,
+                                    contentDescription = "Toggle re-enter password visibility",
+                                    tint = Color(0xFF117A43),
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        },
+                        testTag = "auth_signup_repassword_input"
+                    )
+                    Spacer(modifier = Modifier.height(14.dp))
+                } else {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("auth_login_box")
+                    ) {
+                        Text(
+                            text = "Username",
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = Color(0xFF2B332F),
+                            modifier = Modifier.padding(bottom = 6.dp)
+                        )
+                        NeonAuthInputField(
+                            value = loginIdentifier,
+                            onValueChange = { raw ->
+                                val sanitized = sanitizeUsernameInput(
+                                    raw = raw,
+                                    maxLength = 40,
+                                    allowLeadingAt = true,
+                                    forceLowercase = true
+                                )
+                                loginIdentifier = sanitized.value
+                                loginInvalidCharWarning = sanitized.hadDisallowedInput
+                                clearError()
+                            },
+                            placeholder = "Enter your username",
+                            leadingIcon = Icons.Default.AlternateEmail,
+                            testTag = "auth_login_identifier_input"
+                        )
+                        Spacer(modifier = Modifier.height(16.dp))
+
+                        Text(
+                            text = "Password",
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = Color(0xFF2B332F),
+                            modifier = Modifier.padding(bottom = 6.dp)
+                        )
+                        NeonAuthInputField(
+                            value = loginPassword,
+                            onValueChange = {
+                                loginPassword = it
+                                clearError()
+                            },
+                            placeholder = "Enter your password",
+                            leadingIcon = Icons.Default.Lock,
+                            isPassword = !showLoginPassword,
+                            trailingIcon = {
+                                IconButton(
+                                    onClick = { showLoginPassword = !showLoginPassword },
+                                    modifier = Modifier.testTag("auth_login_password_toggle")
+                                ) {
+                                    Icon(
+                                        imageVector = if (showLoginPassword) Icons.Default.Visibility else Icons.Default.VisibilityOff,
+                                        contentDescription = "Toggle login password visibility",
+                                        tint = Color(0xFF117A43),
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            },
+                            testTag = "auth_login_password_input"
+                        )
+                        Spacer(modifier = Modifier.height(16.dp))
+                    }
+                }
 
                     val showBanner = errorMessage != null &&
                         !errorMessage.orEmpty().contains("PERMISSION_DENIED", ignoreCase = true) &&
@@ -822,15 +591,15 @@ fun AuthScreen(
                         )
                     }
 
-                    val primaryButtonShape = if (activeTab == AuthTab.LOGIN) {
-                        RoundedCornerShape(12.dp)
+                    Spacer(modifier = Modifier.height(4.dp))
+
+                    val submitShape = RoundedCornerShape(14.dp)
+                    val submitBackgroundBrush = if (activeTab == AuthTab.SIGN_UP) {
+                        Brush.horizontalGradient(
+                            colors = listOf(Color(0xFF0D5C36), Color(0xFF16A35B), Color(0xFF1DB954))
+                        )
                     } else {
-                        RoundedCornerShape(16.dp)
-                    }
-                    val primaryButtonBrush = if (activeTab == AuthTab.LOGIN) {
-                        Brush.horizontalGradient(listOf(LoginGreenStart, LoginGreenEnd))
-                    } else {
-                        Brush.horizontalGradient(listOf(EmeraldDark, EmeraldBright))
+                        SolidColor(Color(0xFF1DB954))
                     }
 
                     Button(
@@ -919,7 +688,6 @@ fun AuthScreen(
                                         }
                                     } catch (e: Exception) {
                                         isLoading = false
-                                        val msg = e.localizedMessage ?: "Unable to create account."
                                         val fallbackUid = PasswordHasher.generateUsernameUid()
                                         localAuthStore.signUpUser(cleanName, cleanUser, cleanDob, signupPassword, uid = fallbackUid)
                                         PendingAuthCredentials.clear()
@@ -984,19 +752,15 @@ fun AuthScreen(
                                 }
                             }
                         },
-                        enabled = !isLoading,
-                        shape = primaryButtonShape,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = Color.Transparent,
-                            contentColor = Color.White
-                        ),
+                        enabled = !isLoading && !isGoogleLoading,
+                        shape = submitShape,
+                        colors = ButtonDefaults.buttonColors(containerColor = Color.Transparent),
+                        elevation = ButtonDefaults.buttonElevation(defaultElevation = 0.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(52.dp)
-                            .background(
-                                brush = primaryButtonBrush,
-                                shape = primaryButtonShape
-                            )
+                            .height(50.dp)
+                            .clip(submitShape)
+                            .background(brush = submitBackgroundBrush, shape = submitShape)
                             .testTag(if (activeTab == AuthTab.SIGN_UP) "auth_signup_button" else "auth_login_button")
                     ) {
                         if (isLoading) {
@@ -1008,105 +772,343 @@ fun AuthScreen(
                             Spacer(modifier = Modifier.width(10.dp))
                             Text(
                                 text = stringResource(R.string.signing_in),
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White,
+                                fontSize = 15.5.sp
                             )
                         } else {
                             Text(
                                 text = if (activeTab == AuthTab.SIGN_UP) "Continue to Neon Chat" else "Log In",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White,
+                                fontSize = 15.5.sp
                             )
                         }
                     }
 
-
+                    Spacer(modifier = Modifier.height(12.dp))
 
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(MintLight.copy(alpha = 0.65f))
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Lock,
-                            contentDescription = null,
-                            tint = EmeraldDark,
-                            modifier = Modifier.size(18.dp)
+                        HorizontalDivider(
+                            modifier = Modifier.weight(1f),
+                            thickness = 1.dp,
+                            color = Color(0xFFD4DDD8)
                         )
                         Text(
-                            text = "Instant @username account access, real-time WebSocket messaging & offline auto-queue sync (${networkStatus.transportLabel}).",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = EmeraldDeep,
-                            textAlign = TextAlign.Start
+                            text = "or",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = Color(0xFF5B6660),
+                            modifier = Modifier.padding(horizontal = 12.dp)
                         )
+                        HorizontalDivider(
+                            modifier = Modifier.weight(1f),
+                            thickness = 1.dp,
+                            color = Color(0xFFD4DDD8)
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    OutlinedButton(
+                        onClick = {
+                            clearError()
+                            isGoogleLoading = true
+                            onGoogleSignInClicked(
+                                context = context,
+                                credentialManager = credentialManager,
+                                onAuthSuccess = { accountInfo ->
+                                    scope.launch {
+                                        try {
+                                            onGoogleAuthSuccess(accountInfo)
+                                            onAuthSuccess()
+                                        } catch (e: Exception) {
+                                            errorMessage = e.localizedMessage ?: "Google Sign-In failed."
+                                        } finally {
+                                            isGoogleLoading = false
+                                        }
+                                    }
+                                },
+                                onAuthError = { msg ->
+                                    isGoogleLoading = false
+                                    errorMessage = msg
+                                },
+                                onAuthCancelled = {
+                                    isGoogleLoading = false
+                                },
+                                scope = scope
+                            )
+                        },
+                        enabled = !isLoading && !isGoogleLoading,
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = Color.White,
+                            contentColor = Color(0xFF1E2421)
+                        ),
+                        border = BorderStroke(1.5.dp, Color(0xFFD4DDD8)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(50.dp)
+                            .testTag("auth_google_button")
+                    ) {
+                        if (isGoogleLoading) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                color = Color(0xFF117A43),
+                                strokeWidth = 2.2.dp
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text(
+                                text = stringResource(R.string.signing_in),
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color(0xFF1E2421)
+                            )
+                        } else {
+                            GoogleGLogoIcon(modifier = Modifier.size(20.dp))
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Text(
+                                text = "Continue with Google",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color(0xFF1E2421)
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(16.dp))
+
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = Color(0xFFEAF3EE),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Lock,
+                                contentDescription = null,
+                                tint = Color(0xFF0E5A36),
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "Instant @username account access, real-time WebSocket messaging & offline auto-queue sync (${networkStatus.transportLabel}).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFF2B332F),
+                                fontSize = 12.sp,
+                                lineHeight = 16.5.sp,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                        }
                     }
                 }
             }
         }
-    }
 
-    if (showDatePicker) {
-        val datePickerState = rememberDatePickerState()
-        DatePickerDialog(
-            onDismissRequest = { showDatePicker = false },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        val millis = datePickerState.selectedDateMillis
-                        if (millis != null) {
-                            val formatter = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
-                                timeZone = TimeZone.getTimeZone("UTC")
+        if (showDatePicker) {
+            val datePickerState = rememberDatePickerState()
+            DatePickerDialog(
+                onDismissRequest = { showDatePicker = false },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            val millis = datePickerState.selectedDateMillis
+                            if (millis != null) {
+                                val formatter = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
+                                    timeZone = TimeZone.getTimeZone("UTC")
+                                }
+                                dob = formatter.format(Date(millis))
+                                clearError()
                             }
-                            dob = formatter.format(Date(millis))
-                            clearError()
+                            showDatePicker = false
                         }
-                        showDatePicker = false
+                    ) {
+                        Text(stringResource(R.string.save), color = Color(0xFF0E5A36))
                     }
-                ) {
-                    Text(stringResource(R.string.save), color = EmeraldDark)
+                },
+                dismissButton = {
+                    TextButton(onClick = { showDatePicker = false }) {
+                        Text(stringResource(R.string.cancel))
+                    }
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { showDatePicker = false }) {
-                    Text(stringResource(R.string.cancel))
-                }
+            ) {
+                DatePicker(state = datePickerState)
             }
-        ) {
-            DatePicker(state = datePickerState)
         }
     }
 }
 
 @Composable
-private fun AuthModeSegment(
+private fun GoogleGLogoIcon(modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val strokeWidth = size.minDimension * 0.21f
+        val inset = strokeWidth / 2f
+        val arcSize = Size(size.width - strokeWidth, size.height - strokeWidth)
+        val topLeft = Offset(inset, inset)
+        val stroke = Stroke(width = strokeWidth, cap = StrokeCap.Butt)
+
+        drawArc(
+            color = Color(0xFFEA4335),
+            startAngle = 215f,
+            sweepAngle = 105f,
+            useCenter = false,
+            topLeft = topLeft,
+            size = arcSize,
+            style = stroke
+        )
+        drawArc(
+            color = Color(0xFFFBBC05),
+            startAngle = 142f,
+            sweepAngle = 76f,
+            useCenter = false,
+            topLeft = topLeft,
+            size = arcSize,
+            style = stroke
+        )
+        drawArc(
+            color = Color(0xFF34A853),
+            startAngle = 42f,
+            sweepAngle = 103f,
+            useCenter = false,
+            topLeft = topLeft,
+            size = arcSize,
+            style = stroke
+        )
+        drawArc(
+            color = Color(0xFF4285F4),
+            startAngle = -4f,
+            sweepAngle = 49f,
+            useCenter = false,
+            topLeft = topLeft,
+            size = arcSize,
+            style = stroke
+        )
+        drawLine(
+            color = Color(0xFF4285F4),
+            start = Offset(size.width * 0.50f, size.height * 0.50f),
+            end = Offset(size.width - inset * 0.25f, size.height * 0.50f),
+            strokeWidth = strokeWidth,
+            cap = StrokeCap.Butt
+        )
+    }
+}
+
+@Composable
+private fun AuthTabButton(
     label: String,
     selected: Boolean,
-    testTag: String,
     modifier: Modifier = Modifier,
+    testTag: String,
     onClick: () -> Unit
 ) {
     Surface(
+        shape = RoundedCornerShape(11.dp),
+        color = if (selected) Color(0xFF0E5A36) else Color.Transparent,
+        shadowElevation = if (selected) 4.dp else 0.dp,
         modifier = modifier
-            .minimumInteractiveComponentSize()
+            .height(44.dp)
             .clip(RoundedCornerShape(11.dp))
             .clickable(onClick = onClick)
-            .testTag(testTag),
-        shape = RoundedCornerShape(11.dp),
-        color = if (selected) EmeraldDark else Color.Transparent
+            .testTag(testTag)
     ) {
         Box(
-            modifier = Modifier.padding(vertical = 10.dp, horizontal = 8.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 10.dp),
             contentAlignment = Alignment.Center
         ) {
             Text(
                 text = label,
-                style = MaterialTheme.typography.labelLarge,
-                color = if (selected) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
-                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                fontSize = 14.5.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                color = if (selected) Color.White else Color(0xFF5B6660),
+                maxLines = 1
             )
+        }
+    }
+}
+
+@Composable
+private fun NeonAuthInputField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    placeholder: String,
+    leadingIcon: ImageVector,
+    isPassword: Boolean = false,
+    trailingIcon: @Composable (() -> Unit)? = null,
+    testTag: String
+) {
+    var isFocused by remember { mutableStateOf(false) }
+    val borderColor = if (isFocused) Color(0xFF159954) else Color(0xFFD4DDD8)
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = Color(0xFFF4F7F5),
+        border = BorderStroke(1.5.dp, borderColor),
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(50.dp)
+            .testTag(testTag)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = leadingIcon,
+                contentDescription = null,
+                tint = Color(0xFF117A43),
+                modifier = Modifier.size(20.dp)
+            )
+            Spacer(modifier = Modifier.width(12.dp))
+
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                if (value.isEmpty()) {
+                    Text(
+                        text = placeholder,
+                        fontSize = 14.5.sp,
+                        color = Color(0xFF77827C)
+                    )
+                }
+                BasicTextField(
+                    value = value,
+                    onValueChange = onValueChange,
+                    singleLine = true,
+                    textStyle = TextStyle(
+                        fontSize = 14.5.sp,
+                        color = Color(0xFF1E2421),
+                        fontWeight = FontWeight.Normal
+                    ),
+                    cursorBrush = SolidColor(Color(0xFF159954)),
+                    visualTransformation = if (isPassword) PasswordVisualTransformation() else VisualTransformation.None,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onFocusChanged { isFocused = it.isFocused }
+                )
+            }
+
+            if (trailingIcon != null) {
+                Box(contentAlignment = Alignment.Center) {
+                    trailingIcon()
+                }
+            }
         }
     }
 }

@@ -95,5 +95,18 @@
     <string name="profile_views_label_both">Photo &amp; Chat</string>
     <string name="profile_views_badge_new">New</string>
     <string name="profile_views_badge_seen">Seen</string>
+    <string name="qr_code_title">QR code</string>
+    <string name="qr_tab_my_code">MY CODE</string>
+    <string name="qr_tab_scan_code">SCAN CODE</string>
+    <string name="qr_scan_prompt">Scan a Neon Chat QR code</string>
+    <string name="qr_card_subtitle">Scan the QR code to add me on Neon Chat</string>
+    <string name="qr_action_copy_link">Copy Link</string>
+    <string name="qr_action_share">Share</string>
+    <string name="qr_action_save">Save</string>
+    <string name="qr_link_copied">Profile link copied!</string>
+    <string name="qr_gallery_desc">Scan QR code from gallery</string>
+    <string name="qr_flash_desc">Toggle flash</string>
+    <string name="qr_no_code_in_image">No QR code found in that image.</string>
+    <string name="qr_flash_unavailable">Flashlight is unavailable on this device.</string>
 </resources>
 

@@ -471,6 +471,13 @@ class NomiChatViewModel(
                 onError("User not found from QR code.")
                 return@launch
             }
+            val myHandle = (profileState.value as? UiState.Success)?.data?.username.orEmpty()
+            if (result.ownerUid == currentUserId ||
+                (myHandle.isNotBlank() && result.username.equals(myHandle, ignoreCase = true))
+            ) {
+                onError("You cannot add your own username.")
+                return@launch
+            }
             val addRes = repository.addContact(
                 userId = currentUserId,
                 name = result.displayName,
@@ -478,10 +485,13 @@ class NomiChatViewModel(
                 phone = "",
                 threadType = "chat",
                 peerUid = result.ownerUid,
-                isRegisteredPeer = true
+                isRegisteredPeer = true,
+                peerPhotoData = result.photoData,
+                peerBio = result.bio
             )
             addRes.fold(
                 onSuccess = { contactId ->
+                    _selectedFilter.value = ChatPillFilter.CHATS
                     val thread = ChatThread(
                         id = contactId,
                         userId = currentUserId,
@@ -503,6 +513,46 @@ class NomiChatViewModel(
         }
     }
 
+    fun openOrCreateChatWithViewer(
+        viewerUid: String,
+        viewerUsername: String,
+        viewerName: String,
+        viewerPhoto: String?,
+        onSuccess: (String) -> Unit
+    ) {
+        viewModelScope.launch {
+            val contacts = (allContactsState.value as? UiState.Success)?.data.orEmpty()
+            val existing = contacts.firstOrNull {
+                (viewerUid.isNotBlank() && it.peerUid == viewerUid) ||
+                (viewerUsername.isNotBlank() && it.username.equals(viewerUsername, ignoreCase = true))
+            }
+            if (existing != null) {
+                onSuccess(existing.id)
+            } else {
+                val addRes = repository.addContact(
+                    userId = currentUserId,
+                    name = viewerName.ifBlank { "Neon User" },
+                    username = viewerUsername,
+                    phone = "",
+                    threadType = "chat",
+                    peerUid = viewerUid.ifBlank { viewerUsername },
+                    isRegisteredPeer = true,
+                    peerPhotoData = viewerPhoto,
+                    peerBio = ""
+                )
+                addRes.fold(
+                    onSuccess = { contactId ->
+                        _selectedFilter.value = ChatPillFilter.CHATS
+                        onSuccess(contactId)
+                    },
+                    onFailure = {
+                        _popupMessage.value = "Failed to open chat with viewer."
+                    }
+                )
+            }
+        }
+    }
+
     val filteredContactsState: StateFlow<UiState<List<ChatThread>>> = combine(
         allContactsState,
         _searchQuery,
@@ -513,6 +563,10 @@ class NomiChatViewModel(
             is UiState.Error -> state
             is UiState.Success -> {
                 val q = query.trim().lowercase()
+                val parsedLinkHandle = com.example.data.repository.NomiChatRepository
+                    .parseProfileLookupInput(query)
+                    ?.username
+                    ?.takeIf { it.isNotBlank() }
                 val filtered = state.data.filter { thread ->
                     val matchesInbox = !thread.archived
                     val matchesTab = when (filter) {
@@ -522,7 +576,8 @@ class NomiChatViewModel(
                     val matchesQuery = q.isEmpty() ||
                         thread.name.lowercase().contains(q) ||
                         thread.username.lowercase().contains(q) ||
-                        thread.phone.lowercase().contains(q)
+                        thread.phone.lowercase().contains(q) ||
+                        (parsedLinkHandle != null && thread.username.equals(parsedLinkHandle, ignoreCase = true))
                     matchesInbox && matchesTab && matchesQuery
                 }
                 val ranked = filtered.sortedWith(
@@ -1637,7 +1692,9 @@ class NomiChatViewModel(
             _usernameSearchState.value = UsernameSearchState.NotFound("Please enter a username.")
             return
         }
-        val clean = com.example.data.repository.NomiChatRepository.exactUsernameOrNull(username)
+        val parsed = com.example.data.repository.NomiChatRepository.parseProfileLookupInput(username)
+        val clean = parsed?.username?.takeIf { it.isNotBlank() }
+            ?: com.example.data.repository.NomiChatRepository.exactUsernameOrNull(username)
         if (clean == null) {
             _usernameSearchState.value = UsernameSearchState.NotFound("Account Not Found")
             return
@@ -1676,6 +1733,68 @@ class NomiChatViewModel(
         _usernameSearchState.value = UsernameSearchState.Idle
     }
 
+    fun addDirectChatByLinkAndOpen(rawInput: String) {
+        val parsed = com.example.data.repository.NomiChatRepository.parseProfileLookupInput(rawInput)
+        val clean = parsed?.username?.takeIf { it.isNotBlank() }
+            ?: com.example.data.repository.NomiChatRepository.exactUsernameOrNull(rawInput)
+        if (clean == null) {
+            _popupMessage.value = "Account Not Found"
+            return
+        }
+        val myHandle = (profileState.value as? UiState.Success)?.data?.username.orEmpty()
+        viewModelScope.launch {
+            val existingContacts = (allContactsState.value as? UiState.Success)?.data.orEmpty()
+            val existingThread = existingContacts.firstOrNull { c ->
+                c.threadType == "chat" && c.username.equals(clean, ignoreCase = true)
+            }
+            if (existingThread != null) {
+                _isSearchVisible.value = false
+                _searchQuery.value = ""
+                openConversation(existingThread.id)
+                return@launch
+            }
+            val found = repository.lookupUserByUsername(clean, viewerUserId = currentUserId).getOrNull()
+                ?: parsed?.uid?.takeIf { it.isNotBlank() }?.let { uid ->
+                    com.example.data.model.DirectoryLookupResult(
+                        username = clean,
+                        displayName = clean,
+                        ownerUid = uid,
+                        verified = true,
+                        accountStatus = "active"
+                    )
+                }
+            if (found == null) {
+                _popupMessage.value = "Account Not Found"
+                return@launch
+            }
+            if (found.ownerUid == currentUserId ||
+                (myHandle.isNotBlank() && found.username.equals(myHandle, ignoreCase = true))
+            ) {
+                _popupMessage.value = "You cannot add your own username."
+                return@launch
+            }
+            repository.addContact(
+                userId = currentUserId,
+                name = found.displayName,
+                username = found.username,
+                phone = "",
+                threadType = "chat",
+                peerUid = found.ownerUid,
+                isRegisteredPeer = true,
+                peerPhotoData = found.photoData,
+                peerBio = found.bio
+            ).onSuccess { contactId ->
+                _isSearchVisible.value = false
+                _searchQuery.value = ""
+                _selectedFilter.value = ChatPillFilter.CHATS
+                _popupMessage.value = "Added @${found.username} to chats!"
+                openConversation(contactId)
+            }.onFailure { err ->
+                _popupMessage.value = err.localizedMessage?.ifBlank { "Account Not Found" } ?: "Account Not Found"
+            }
+        }
+    }
+
     fun addDirectChatByUsername(
         username: String,
         onSuccess: () -> Unit
@@ -1685,7 +1804,9 @@ class NomiChatViewModel(
             _usernameSearchState.value = UsernameSearchState.NotFound("Please enter a username.")
             return
         }
-        val clean = com.example.data.repository.NomiChatRepository.exactUsernameOrNull(username)
+        val parsed = com.example.data.repository.NomiChatRepository.parseProfileLookupInput(username)
+        val clean = parsed?.username?.takeIf { it.isNotBlank() }
+            ?: com.example.data.repository.NomiChatRepository.exactUsernameOrNull(username)
         if (clean == null) {
             _usernameSearchState.value = UsernameSearchState.NotFound("Account Not Found")
             return
@@ -1736,7 +1857,9 @@ class NomiChatViewModel(
                 phone = "",
                 threadType = "chat",
                 peerUid = found.ownerUid,
-                isRegisteredPeer = true
+                isRegisteredPeer = true,
+                peerPhotoData = found.photoData,
+                peerBio = found.bio
             ).onSuccess {
                 _usernameSearchState.value = UsernameSearchState.Idle
                 _selectedFilter.value = ChatPillFilter.CHATS

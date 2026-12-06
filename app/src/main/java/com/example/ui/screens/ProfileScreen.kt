@@ -112,6 +112,7 @@ import com.example.ui.theme.EmeraldMid
 import com.example.ui.theme.EmeraldVibrant
 import com.example.ui.theme.ErrorRed
 import com.example.ui.theme.MintLight
+import com.example.ui.theme.QrButtonBlack
 
 private val VerifiedBadgeBlue = Color(0xFF1E9BF0)
 
@@ -500,7 +501,7 @@ fun ProfileScreen(
 
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
@@ -522,16 +523,22 @@ fun ProfileScreen(
                                         onClick = onOpenQrCode,
                                         modifier = Modifier
                                             .size(48.dp)
-                                            .clip(CircleShape)
-                                            .background(MintLight.copy(alpha = 0.8f))
                                             .testTag("settings_qr_code_button")
                                     ) {
-                                        Icon(
-                                            imageVector = Icons.Default.QrCode,
-                                            contentDescription = "My QR Code",
-                                            tint = EmeraldDark,
-                                            modifier = Modifier.size(22.dp)
-                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .size(38.dp)
+                                                .clip(CircleShape)
+                                                .background(QrButtonBlack),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.QrCode,
+                                                contentDescription = "My QR Code",
+                                                tint = Color.White,
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                        }
                                     }
                                 }
 

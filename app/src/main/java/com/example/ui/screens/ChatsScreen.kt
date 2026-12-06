@@ -89,6 +89,7 @@ import com.example.data.model.UiState
 import com.example.data.model.UserProfile
 import com.example.data.model.ViewTrackerSummary
 import com.example.data.network.NetworkStatus
+import com.example.data.repository.NomiChatRepository
 import com.example.ui.components.AvatarCircle
 import com.example.ui.components.EmeraldWaveHeader
 import com.example.ui.components.GoPremiumBanner
@@ -143,6 +144,7 @@ fun ChatsScreen(
     onOpenAdminModeration: () -> Unit = {},
     viewTrackerSummary: ViewTrackerSummary = ViewTrackerSummary(),
     onOpenViewersModal: () -> Unit = {},
+    onQuickAddByLinkOrUsername: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val myUserId = profile?.userId.orEmpty()
@@ -489,8 +491,20 @@ fun ChatsScreen(
                                         }
                                     }
                                     is UiState.Success -> {
+                                        val parsedSearchLookup = remember(searchQuery, isSearchVisible) {
+                                            if (!isSearchVisible || searchQuery.isBlank()) null
+                                            else NomiChatRepository.parseProfileLookupInput(searchQuery)
+                                        }
+                                        val quickAddHandle = parsedSearchLookup?.username
+                                            ?.takeIf { it.isNotBlank() }
+                                            ?.takeUnless { candidate ->
+                                                profile?.username?.equals(candidate, ignoreCase = true) == true ||
+                                                    contactsState.data.any {
+                                                        it.threadType == "chat" && it.username.equals(candidate, ignoreCase = true)
+                                                    }
+                                            }
                                         val showArchivedEntry = selectedFilter == ChatPillFilter.CHATS && archivedChats.isNotEmpty()
-                                        if (contactsState.data.isEmpty() && !showArchivedEntry) {
+                                        if (contactsState.data.isEmpty() && !showArchivedEntry && quickAddHandle == null) {
                                             EmptyChatsState(onAddContactClick = onAddContactClick)
                                         } else {
                                             LazyColumn(
@@ -502,6 +516,14 @@ fun ChatsScreen(
                                                     bottom = 104.dp
                                                 )
                                             ) {
+                                                if (quickAddHandle != null) {
+                                                    item(key = "search_quick_add_handle") {
+                                                        QuickAddSearchBanner(
+                                                            handle = quickAddHandle,
+                                                            onAddClick = { onQuickAddByLinkOrUsername(searchQuery) }
+                                                        )
+                                                    }
+                                                }
                                                 if (showArchivedEntry) {
                                                     item(key = "archived_folder_row") {
                                                         ArchivedFolderRow(
@@ -510,7 +532,7 @@ fun ChatsScreen(
                                                         )
                                                     }
                                                 }
-                                                if (contactsState.data.isEmpty() && showArchivedEntry) {
+                                                if (contactsState.data.isEmpty() && showArchivedEntry && quickAddHandle == null) {
                                                     item(key = "all_chats_archived_hint") {
                                                         Text(
                                                             text = "Your main inbox is clean. Tap Archived above to view or unarchive chats.",
@@ -570,6 +592,78 @@ fun ChatsScreen(
 }
 
 
+
+@Composable
+private fun QuickAddSearchBanner(
+    handle: String,
+    onAddClick: () -> Unit
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 8.dp, vertical = 6.dp)
+            .testTag("search_add_by_link_card"),
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.primaryContainer
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Add @$handle",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "Find & add directly to your chats",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Spacer(modifier = Modifier.width(10.dp))
+            Surface(
+                modifier = Modifier
+                    .height(48.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(onClick = onAddClick)
+                    .testTag("search_add_by_link_button"),
+                color = EmeraldDark,
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Add,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = stringResource(R.string.add_and_chat),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+        }
+    }
+}
 
 @Composable
 fun ArchivedFolderRow(

@@ -2001,3 +2001,85 @@ val Icons.Filled.QrCode: ImageVector
             }
         }.also { _filled_qrCode = it }
     }
+
+private var _filled_contentCopy: ImageVector? = null
+val Icons.Filled.ContentCopy: ImageVector
+    get() {
+        _filled_contentCopy?.let { return it }
+        return materialIcon(name = "filled.ContentCopy") {
+            materialPath {
+                moveTo(16.0f, 1.0f)
+                horizontalLineTo(4.0f)
+                curveTo(2.9f, 1.0f, 2.0f, 1.9f, 2.0f, 3.0f)
+                verticalLineToRelative(14.0f)
+                horizontalLineToRelative(2.0f)
+                verticalLineTo(3.0f)
+                horizontalLineToRelative(12.0f)
+                verticalLineTo(1.0f)
+                close()
+                moveTo(19.0f, 5.0f)
+                horizontalLineTo(8.0f)
+                curveTo(6.9f, 5.0f, 6.0f, 5.9f, 6.0f, 7.0f)
+                verticalLineToRelative(14.0f)
+                curveToRelative(0.0f, 1.1f, 0.9f, 2.0f, 2.0f, 2.0f)
+                horizontalLineToRelative(11.0f)
+                curveToRelative(1.1f, 0.0f, 2.0f, -0.9f, 2.0f, -2.0f)
+                verticalLineTo(7.0f)
+                curveToRelative(0.0f, -1.1f, -0.9f, -2.0f, -2.0f, -2.0f)
+                close()
+                moveTo(19.0f, 21.0f)
+                horizontalLineTo(8.0f)
+                verticalLineTo(7.0f)
+                horizontalLineToRelative(11.0f)
+                verticalLineToRelative(14.0f)
+                close()
+            }
+        }.also { _filled_contentCopy = it }
+    }
+
+private var _filled_flashOn: ImageVector? = null
+val Icons.Filled.FlashOn: ImageVector
+    get() {
+        _filled_flashOn?.let { return it }
+        return materialIcon(name = "filled.FlashOn") {
+            materialPath {
+                moveTo(7.0f, 2.0f)
+                verticalLineToRelative(11.0f)
+                horizontalLineToRelative(3.0f)
+                verticalLineToRelative(9.0f)
+                lineToRelative(7.0f, -12.0f)
+                horizontalLineToRelative(-4.0f)
+                lineToRelative(4.0f, -8.0f)
+                close()
+            }
+        }.also { _filled_flashOn = it }
+    }
+
+private var _filled_flashOff: ImageVector? = null
+val Icons.Filled.FlashOff: ImageVector
+    get() {
+        _filled_flashOff?.let { return it }
+        return materialIcon(name = "filled.FlashOff") {
+            materialPath {
+                moveTo(3.27f, 3.0f)
+                lineTo(2.0f, 4.27f)
+                lineToRelative(5.0f, 5.0f)
+                verticalLineTo(13.0f)
+                horizontalLineToRelative(3.0f)
+                verticalLineToRelative(9.0f)
+                lineToRelative(3.58f, -6.14f)
+                lineTo(17.73f, 20.0f)
+                lineTo(19.0f, 18.73f)
+                lineTo(3.27f, 3.0f)
+                close()
+                moveTo(17.0f, 10.0f)
+                horizontalLineToRelative(-4.0f)
+                lineToRelative(4.0f, -8.0f)
+                horizontalLineTo(7.0f)
+                verticalLineToRelative(2.18f)
+                lineToRelative(8.46f, 8.46f)
+                lineTo(17.0f, 10.0f)
+                close()
+            }
+        }.also { _filled_flashOff = it }
+    }
