@@ -56,10 +56,13 @@ import androidx.compose.material.icons.filled.Crop
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.EmojiEmotions
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RotateRight
 import androidx.compose.material.icons.filled.Undo
 import androidx.compose.material.icons.filled.Visibility
@@ -74,6 +77,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -124,6 +128,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import coil.request.CachePolicy
 import coil.request.ImageRequest
+import com.example.data.media.MediaCompressor
 import com.example.data.model.ChatThread
 import com.example.data.model.StoryDrawStroke
 import com.example.data.model.StoryFontStyle
@@ -187,6 +192,7 @@ private val STORY_REACTION_EMOJIS = listOf(
 fun StoryMediaRenderer(
     localUri: Uri? = null,
     localIsVideo: Boolean = false,
+    localIsAudio: Boolean = false,
     mediaData: String = "",
     mediaType: String = "image",
     storyFont: String = StoryFontStyle.NOTO_NASTALIQ.key,
@@ -210,7 +216,10 @@ fun StoryMediaRenderer(
     val contentScale = if (cropMode == "fit") ContentScale.Fit else ContentScale.Crop
 
     val imageModel = remember(localUri, mediaData, mediaType) {
-        if (localUri == null && mediaType != "video" && !mediaData.startsWith("data:video")) {
+        if (localUri == null &&
+            mediaType != "video" && !mediaData.startsWith("data:video") &&
+            mediaType != "audio" && !mediaData.startsWith("data:audio")
+        ) {
             resolveImageModel(mediaData)
         } else null
     }
@@ -230,7 +239,30 @@ fun StoryMediaRenderer(
         } else null
     }
 
+    val audioTempFile = remember(mediaData, mediaType) {
+        if (localUri == null && (mediaType == "audio" || mediaData.startsWith("data:audio"))) {
+            val header = mediaData.substringBefore(";base64,", "")
+            val ext = when {
+                header.contains("mpeg") || header.contains("mp3") -> "mp3"
+                header.contains("ogg") -> "ogg"
+                header.contains("wav") -> "wav"
+                else -> "m4a"
+            }
+            val b64 = mediaData.substringAfter("base64,", "")
+            runCatching {
+                val bytes = Base64.decode(b64, Base64.DEFAULT)
+                if (bytes.isEmpty()) null
+                else File(context.cacheDir, "story_audio_${mediaData.hashCode()}.$ext").apply {
+                    if (!exists() || length() != bytes.size.toLong()) {
+                        writeBytes(bytes)
+                    }
+                }
+            }.getOrNull()
+        } else null
+    }
+
     val isVideo = (localUri != null && localIsVideo) || videoTempFile != null
+    val isAudio = !isVideo && ((localUri != null && localIsAudio) || audioTempFile != null)
 
     BoxWithConstraints(
         modifier = modifier
@@ -244,7 +276,7 @@ fun StoryMediaRenderer(
         val boxWidthPx = with(LocalDensity.current) { maxWidth.toPx() }.coerceAtLeast(1f)
         val boxHeightPx = with(LocalDensity.current) { maxHeight.toPx() }.coerceAtLeast(1f)
 
-        // 1. Base visual layer (Video, Photo, or Emerald Text Card)
+        // 1. Base visual layer (Video, Audio Card, Photo, or Emerald Text Card)
         when {
             isVideo -> {
                 StoryVideoSurface(
@@ -252,6 +284,14 @@ fun StoryMediaRenderer(
                     videoFile = videoTempFile,
                     cropMode = cropMode,
                     rotationDegrees = rotationDegrees,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+            isAudio -> {
+                StoryAudioPlayerLayer(
+                    audioUri = localUri,
+                    audioFile = audioTempFile,
+                    title = musicTag.ifBlank { "Audio Story" },
                     modifier = Modifier.fillMaxSize()
                 )
             }
@@ -599,11 +639,154 @@ private fun StoryVideoSurface(
 }
 
 @Composable
+private fun StoryAudioPlayerLayer(
+    audioUri: Uri?,
+    audioFile: File?,
+    title: String,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    var isPlaying by remember(audioUri, audioFile) { mutableStateOf(false) }
+    var isPrepared by remember(audioUri, audioFile) { mutableStateOf(false) }
+    var mediaPlayer by remember(audioUri, audioFile) { mutableStateOf<MediaPlayer?>(null) }
+
+    DisposableEffect(audioUri, audioFile) {
+        val player = MediaPlayer()
+        val configured = runCatching {
+            when {
+                audioUri != null -> player.setDataSource(context, audioUri)
+                audioFile != null && audioFile.exists() -> player.setDataSource(audioFile.absolutePath)
+                else -> return@runCatching false
+            }
+            player.isLooping = true
+            player.setOnPreparedListener { mp ->
+                isPrepared = true
+                runCatching {
+                    mp.start()
+                    isPlaying = true
+                }
+            }
+            player.setOnErrorListener { _, _, _ ->
+                isPlaying = false
+                true
+            }
+            player.prepareAsync()
+            true
+        }.getOrDefault(false)
+        if (configured) {
+            mediaPlayer = player
+        } else {
+            runCatching { player.release() }
+        }
+        onDispose {
+            runCatching {
+                player.stop()
+                player.release()
+            }
+            mediaPlayer = null
+            isPlaying = false
+            isPrepared = false
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(
+                Brush.verticalGradient(
+                    listOf(Color(0xFF041F15), EmeraldDeep, Color(0xFF0A4A33))
+                )
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            modifier = Modifier
+                .padding(horizontal = 32.dp)
+                .fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(20.dp)
+        ) {
+            Surface(
+                modifier = Modifier.size(144.dp),
+                shape = CircleShape,
+                color = EmeraldMid.copy(alpha = 0.35f),
+                border = BorderStroke(3.dp, EmeraldBright.copy(alpha = 0.85f)),
+                shadowElevation = 12.dp
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Default.MusicNote,
+                        contentDescription = "Audio story",
+                        tint = Color.White,
+                        modifier = Modifier.size(64.dp)
+                    )
+                }
+            }
+
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = title.ifBlank { "Audio Story" },
+                    style = MaterialTheme.typography.titleLarge,
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = if (isPlaying) "Playing audio…" else if (isPrepared) "Paused" else "Loading audio…",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MintOnlineGlow
+                )
+            }
+
+            Surface(
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .size(62.dp)
+                    .clip(CircleShape)
+                    .clickable(enabled = isPrepared) {
+                        val mp = mediaPlayer ?: return@clickable
+                        runCatching {
+                            if (mp.isPlaying) {
+                                mp.pause()
+                                isPlaying = false
+                            } else {
+                                mp.start()
+                                isPlaying = true
+                            }
+                        }
+                    }
+                    .testTag("story_audio_play_pause"),
+                shape = CircleShape,
+                color = EmeraldBright,
+                shadowElevation = 8.dp
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                        contentDescription = if (isPlaying) "Pause audio" else "Play audio",
+                        tint = EmeraldDeep,
+                        modifier = Modifier.size(32.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 fun StoryEditorScreen(
     mediaUri: Uri?,
     contacts: List<ChatThread>,
     isPosting: Boolean,
+    errorMessage: String? = null,
+    onDismissError: () -> Unit = {},
     onPickMediaClick: () -> Unit,
+    onPickAudioClick: () -> Unit = {},
     onClose: () -> Unit,
     onPostStory: (
         uri: Uri?,
@@ -624,9 +807,11 @@ fun StoryEditorScreen(
     }
 
     val context = LocalContext.current
-    val isVideo = remember(mediaUri) {
-        mediaUri?.let { context.contentResolver.getType(it).orEmpty().startsWith("video/") } == true
+    val mediaKind = remember(mediaUri) {
+        mediaUri?.let { MediaCompressor.detectStoryMediaKind(context, it) }
     }
+    val isVideo = mediaKind == MediaCompressor.StoryMediaKind.VIDEO
+    val isAudio = mediaKind == MediaCompressor.StoryMediaKind.AUDIO
 
     var activeTool by remember { mutableStateOf(EditorToolMode.NONE) }
     var caption by remember { mutableStateOf("") }
@@ -634,6 +819,12 @@ fun StoryEditorScreen(
 
     var musicTag by remember { mutableStateOf("") }
     var customMusicInput by remember { mutableStateOf("") }
+
+    LaunchedEffect(mediaUri, isAudio) {
+        if (mediaUri != null && isAudio && musicTag.isBlank()) {
+            musicTag = MediaCompressor.extractAudioMetadataLabel(context, mediaUri)
+        }
+    }
 
     var overlayText by remember { mutableStateOf("") }
     var overlayFont by remember { mutableStateOf(StoryFontStyle.NOTO_NASTALIQ) }
@@ -705,6 +896,7 @@ fun StoryEditorScreen(
             StoryMediaRenderer(
                 localUri = mediaUri,
                 localIsVideo = isVideo,
+                localIsAudio = isAudio,
                 storyFont = overlayFont.key,
                 musicTag = musicTag,
                 overlayText = overlayText,
@@ -770,6 +962,18 @@ fun StoryEditorScreen(
                     Icon(
                         imageVector = Icons.Default.AddPhotoAlternate,
                         contentDescription = "Change photo or video",
+                        tint = Color.White,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                EditorCircleIconButton(
+                    active = isAudio,
+                    onClick = { if (!isPosting) onPickAudioClick() },
+                    testTag = "story_editor_pick_audio"
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.MusicNote,
+                        contentDescription = "Pick audio or song file",
                         tint = Color.White,
                         modifier = Modifier.size(20.dp)
                     )
@@ -939,6 +1143,30 @@ fun StoryEditorScreen(
                                     ) {
                                         Icon(Icons.Default.Check, contentDescription = "Apply music", tint = EmeraldDeep)
                                     }
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        activeTool = EditorToolMode.NONE
+                                        onPickAudioClick()
+                                    },
+                                    border = BorderStroke(1.dp, EmeraldBright.copy(alpha = 0.75f)),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("story_music_pick_device_audio")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.MusicNote,
+                                        contentDescription = null,
+                                        tint = EmeraldBright,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = "Pick Song / Audio File from Device",
+                                        color = Color.White,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
                                 }
                             }
                         }
@@ -1228,6 +1456,49 @@ fun StoryEditorScreen(
                 }
             }
 
+            AnimatedVisibility(visible = !errorMessage.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color(0xFFB71C1C).copy(alpha = 0.94f),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.28f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("story_editor_error_banner")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ErrorOutline,
+                            contentDescription = "Story error",
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = errorMessage.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color.White,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = onDismissError,
+                            modifier = Modifier.size(28.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Dismiss error",
+                                tint = Color.White,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
             // Bottom Caption Input + @ Mention Button
             Surface(
                 shape = RoundedCornerShape(24.dp),
@@ -1395,6 +1666,7 @@ private fun EditorCircleIconButton(
 fun StoryViewerScreen(
     stories: List<StoryItem>,
     currentUserId: String,
+    currentUsername: String = "",
     observeStoryViews: (String) -> Flow<List<StoryViewRecord>>,
     onStoryViewed: (StoryItem) -> Unit,
     onToggleLike: (StoryItem) -> Unit,
@@ -1415,7 +1687,8 @@ fun StoryViewerScreen(
     var currentIndex by remember(stories.firstOrNull()?.userId) { mutableIntStateOf(0) }
     val safeIndex = currentIndex.coerceIn(0, stories.lastIndex)
     val story = stories[safeIndex]
-    val isOwner = story.userId == currentUserId
+    val isOwner = (currentUserId.isNotBlank() && story.userId == currentUserId) ||
+        (currentUsername.isNotBlank() && story.authorUsername.equals(currentUsername, ignoreCase = true))
 
     var replyText by remember(story.id) { mutableStateOf("") }
     var showViewsSheet by remember { mutableStateOf(false) }
@@ -1446,10 +1719,10 @@ fun StoryViewerScreen(
     val shouldPause = isHoldPaused || showViewsSheet || replyText.isNotEmpty()
     LaunchedEffect(story.id, shouldPause, stories.size) {
         if (shouldPause) return@LaunchedEffect
-        val totalDurationMs = if (story.mediaType == "video" || story.mediaData.startsWith("data:video")) {
-            10_000L
-        } else {
-            6_000L
+        val totalDurationMs = when {
+            story.mediaType == "audio" || story.mediaData.startsWith("data:audio") -> 15_000L
+            story.mediaType == "video" || story.mediaData.startsWith("data:video") -> 10_000L
+            else -> 6_000L
         }
         val stepMs = 50L
         while (progressFraction < 1f) {

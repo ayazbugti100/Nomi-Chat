@@ -2,6 +2,7 @@ package com.example.data.local
 
 import android.content.Context
 import com.example.data.model.ADMIN_GMAIL
+import com.example.data.model.isAdminEmail
 import com.example.data.model.AdminUserRecord
 import com.example.data.model.BAN_REPORT_LIMIT
 import com.example.data.model.ChatMessage
@@ -265,13 +266,15 @@ class LocalAuthStore(val context: Context) {
     }
 
     suspend fun validateActiveSession(activeUsername: String): LocalAuthOutcome = withContext(Dispatchers.IO) {
-        val cleanUser = NomiChatRepository.normalizeUsername(activeUsername).take(40)
-        if (cleanUser.isEmpty()) {
+        val rawIdentifier = activeUsername.trim()
+        val cleanUser = NomiChatRepository.normalizeUsername(rawIdentifier).take(40)
+        if (rawIdentifier.isEmpty() || cleanUser.isEmpty()) {
             return@withContext LocalAuthOutcome.Error("No active session.")
         }
         mutex.withLock {
             val root = readRootUnlocked()
-            val accountKey = findAccountKeyByUsernameUnlocked(root, cleanUser)
+            val accountKey = findAccountKeyByUsernameUnlocked(root, rawIdentifier)
+                ?: findAccountKeyByUsernameUnlocked(root, cleanUser)
                 ?: return@withContext LocalAuthOutcome.Error("User not found.")
             val account = root.optJSONObject(accountKey)
                 ?: return@withContext LocalAuthOutcome.Error("User not found.")
@@ -884,11 +887,11 @@ class LocalAuthStore(val context: Context) {
         createdAtMs: Long = System.currentTimeMillis()
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
-            require(mediaData.isNotBlank() && mediaData.length <= 920000) { "Story media is invalid or too large." }
+            require(mediaData.isNotBlank() && mediaData.length <= 1_200_000) { "Story media is invalid or too large." }
             val cleanCaption = caption.trim().take(140)
             val normalizedFont = StoryFontStyle.fromKey(storyFont).key
             val cleanMediaType = when (mediaType) {
-                "video", "text" -> mediaType
+                "video", "audio", "text" -> mediaType
                 else -> "image"
             }
             val cleanCrop = if (cropMode == "fit") "fit" else "crop"
@@ -902,6 +905,7 @@ class LocalAuthStore(val context: Context) {
                     ?: throw IllegalStateException("Account not found.")
                 val account = root.optJSONObject(accountKey)
                     ?: throw IllegalStateException("Account not found.")
+                val resolvedUserId = account.optString("userId", accountKey).ifBlank { accountKey }
                 val storyId = "st_${UUID.randomUUID().toString().take(10)}"
                 val expiresAtMs = createdAtMs + STORY_DURATION_MS
                 val authorPhoto = if (account.isNull("photoData")) null else account.optString("photoData").takeIf { it.isNotBlank() }
@@ -911,7 +915,7 @@ class LocalAuthStore(val context: Context) {
                 val keptStories = JSONArray()
                 val newObj = JSONObject().apply {
                     put("id", storyId)
-                    put("userId", accountKey)
+                    put("userId", resolvedUserId)
                     put("authorName", account.optString("displayName", accountKey).take(60))
                     put("authorUsername", account.optString("username", accountKey).take(40))
                     if (authorPhoto != null) put("authorPhotoData", authorPhoto) else put("authorPhotoData", JSONObject.NULL)
@@ -1151,6 +1155,7 @@ class LocalAuthStore(val context: Context) {
             story.caption.isNotBlank() -> "Story: ${story.caption.take(80)}"
             story.overlayText.isNotBlank() -> "Story: ${story.overlayText.take(80)}"
             story.mediaType == "video" -> "Story: 🎬 Video"
+            story.mediaType == "audio" -> "Story: 🎵 Audio"
             else -> "Story: 📷 Photo"
         }
 
@@ -3324,7 +3329,7 @@ class LocalAuthStore(val context: Context) {
                     )
                 }
                 if (cleanEmail.isNotBlank()) acc.put("email", cleanEmail)
-                if (emailVerified && cleanEmail.equals(ADMIN_GMAIL, ignoreCase = true)) {
+                if (emailVerified && isAdminEmail(cleanEmail)) {
                     acc.put("verified", true)
                 }
                 acc.put("provider", "google")
@@ -3332,11 +3337,14 @@ class LocalAuthStore(val context: Context) {
                 acc.put("updatedAtSec", System.currentTimeMillis() / 1000L)
                 root.put(existingKey, acc)
                 writeRootUnlocked(root)
+                val resolvedEmail = acc.optString("email", cleanEmail).ifBlank { cleanEmail }
                 return@withContext NomiChatRepository.UsernameAuthResult.Success(
                     userId = acc.optString("userId", existingKey),
                     username = resolvedHandle,
                     displayName = resolvedName,
-                    dob = acc.optString("dob", cleanDob)
+                    dob = acc.optString("dob", cleanDob),
+                    email = resolvedEmail,
+                    emailVerified = emailVerified || (acc.optBoolean("verified", false) && isAdminEmail(resolvedEmail))
                 )
             }
 
@@ -3365,7 +3373,7 @@ class LocalAuthStore(val context: Context) {
                 put("maxProfileViewers", 0L)
                 put("online", true)
                 put("showOnlineStatus", true)
-                put("verified", emailVerified && cleanEmail.equals(ADMIN_GMAIL, ignoreCase = true))
+                put("verified", emailVerified && isAdminEmail(cleanEmail))
                 put("accountStatus", "active")
                 put("bannedByAdmin", false)
                 put("reportCount", 0L)
@@ -3391,7 +3399,9 @@ class LocalAuthStore(val context: Context) {
                 userId = cleanUid,
                 username = candidateHandle,
                 displayName = cleanName,
-                dob = cleanDob
+                dob = cleanDob,
+                email = cleanEmail,
+                emailVerified = emailVerified
             )
         }
     }
@@ -3518,10 +3528,11 @@ class LocalAuthStore(val context: Context) {
             )
             current.put(
                 "verified",
-                accountObj.optBoolean(
-                    "verified",
-                    profileObj?.optBoolean("verified", current.optBoolean("verified", false)) ?: false
-                )
+                current.optBoolean("verified", false) ||
+                    accountObj.optBoolean(
+                        "verified",
+                        profileObj?.optBoolean("verified", false) ?: false
+                    )
             )
             val photoData = accountObj.optNullableCleanString("photoData")
                 ?: profileObj?.optNullableCleanString("photoData")

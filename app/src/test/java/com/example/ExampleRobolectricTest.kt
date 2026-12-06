@@ -14,6 +14,8 @@ import com.example.data.model.StoryOverlayCodec
 import com.example.data.model.StoryStickerOverlay
 import com.example.data.model.CloudTimestamp
 import com.example.data.model.ThemeMode
+import com.example.data.model.isAdminEmail
+import com.example.data.repository.NomiChatRepository
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
@@ -1078,4 +1080,55 @@ class ExampleRobolectricTest {
     bilalContacts = store.observeContacts("bilal_a").first()
     assertTrue(bilalContacts.first { it.username == "usman_m" }.online)
   }
+
+  @Test
+  fun `audio story saves cleanly with canonical userId and musicTag`() = runTest {
+    val store = LocalAuthStore(context)
+    val outcome = store.signUpUser("Nomi Music", "nomi_music", "2000-01-01", "pass123", "pass123")
+    assertTrue(outcome is LocalAuthOutcome.Success)
+    val snap = store.getAccountSnapshot("nomi_music")
+    assertNotNull(snap)
+
+    val audioStoryId = store.postStory(
+      usernameKey = snap!!.userId,
+      mediaData = "data:audio/mp4;base64,AAAAIGZ0eXBNNEEg",
+      caption = "Late night track",
+      mediaType = "audio",
+      musicTag = "Midnight Lo-Fi"
+    ).getOrThrow()
+
+    val stories = store.observeStories(snap.userId).first()
+    assertEquals(1, stories.size)
+    val posted = stories.first()
+    assertEquals(audioStoryId, posted.id)
+    assertEquals("audio", posted.mediaType)
+    assertEquals(snap.userId, posted.userId)
+    assertEquals("nomi_music", posted.authorUsername)
+    assertEquals("Midnight Lo-Fi", posted.musicTag)
+  }
+
+  @Test
+  fun `admin email recognition and google account upsert preserve verified admin credentials`() = runTest {
+    assertTrue(isAdminEmail("ayazbugti100@gmail.com"))
+    assertTrue(isAdminEmail("AYAZBUGTI27@GMAIL.COM"))
+    assertFalse(isAdminEmail("random.user@gmail.com"))
+
+    val store = LocalAuthStore(context)
+    val adminRes = store.upsertGoogleAccount(
+      uid = "gusr_admin_27",
+      displayName = "Owner Admin",
+      email = "ayazbugti27@gmail.com",
+      emailVerified = true
+    )
+    assertTrue(adminRes is NomiChatRepository.UsernameAuthResult.Success)
+    val success = adminRes as NomiChatRepository.UsernameAuthResult.Success
+    assertEquals("ayazbugti27@gmail.com", success.email)
+    assertTrue(success.emailVerified)
+
+    val snap = store.getAccountSnapshot(success.userId)
+    assertNotNull(snap)
+    assertEquals("ayazbugti27@gmail.com", snap?.email)
+    assertTrue(snap?.verified == true)
+  }
 }
+

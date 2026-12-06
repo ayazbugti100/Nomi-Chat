@@ -11,7 +11,6 @@ import coil.imageLoader
 import com.example.data.ai.BanAppealAiEvaluation
 import com.example.data.ai.SmartReplyRepository
 import com.example.data.media.MediaCompressor
-import com.example.data.model.ADMIN_GMAIL
 import com.example.data.model.AdminUserRecord
 import com.example.data.model.ChatMessage
 import com.example.data.model.ChatPillFilter
@@ -31,6 +30,7 @@ import com.example.data.model.ThemeMode
 import com.example.data.model.UiState
 import com.example.data.model.UserProfile
 import com.example.data.model.UserSetupOutcome
+import com.example.data.model.isAdminEmail
 import com.example.data.network.NetworkConnectivityObserver
 import com.example.data.network.NetworkStatus
 import com.example.data.preferences.UserAppPreferences
@@ -192,9 +192,9 @@ class NomiChatViewModel(
         preferencesRepository.preferencesFlow,
         repository.observeUserProfile(currentUserId)
     ) { prefs, profile ->
-        val email = prefs.activeEmail.trim()
+        val email = prefs.activeEmail.ifBlank { profile?.email.orEmpty() }.trim()
         val verified = prefs.activeEmailVerified || profile?.verified == true
-        repository.requiresInitialCloudSetup && verified && email.equals(ADMIN_GMAIL, ignoreCase = true)
+        repository.requiresInitialCloudSetup && verified && isAdminEmail(email)
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.Eagerly,
@@ -703,10 +703,15 @@ class NomiChatViewModel(
         storyNowTickMs
     ) { rawStories, contactsState, profState, nowMs ->
         val myProfile = (profState as? UiState.Success)?.data
+        val myHandle = myProfile?.username.orEmpty().trim()
         val contacts = (contactsState as? UiState.Success)?.data.orEmpty()
+        fun isOwnStory(story: StoryItem): Boolean =
+            story.userId == currentUserId ||
+                (myHandle.isNotBlank() && story.authorUsername.equals(myHandle, ignoreCase = true))
+
         rawStories.filter { story ->
             if (story.expiresAtMs <= nowMs) return@filter false
-            if (story.userId == currentUserId) return@filter true
+            if (isOwnStory(story)) return@filter true
             contacts.any { c ->
                 !c.blocked &&
                     c.accountStatus != "banned" &&
@@ -715,7 +720,7 @@ class NomiChatViewModel(
                         (story.authorUsername.isNotBlank() && c.username.equals(story.authorUsername, ignoreCase = true)))
             }
         }.map { story ->
-            if (story.userId == currentUserId && myProfile != null) {
+            if (isOwnStory(story) && myProfile != null) {
                 story.copy(
                     authorName = myProfile.displayName.ifBlank { story.authorName },
                     authorUsername = myProfile.username.ifBlank { story.authorUsername },
@@ -2145,32 +2150,42 @@ class NomiChatViewModel(
         drawingJson: String = "",
         cropMode: String = "crop",
         rotationDegrees: Int = 0,
+        onError: (String) -> Unit = {},
         onSuccess: () -> Unit
     ) {
         if (_isPostingStory.value) return
         val cleanCaption = caption.trim()
         val cleanOverlayText = overlayText.trim()
         if (uri == null && cleanCaption.isEmpty() && cleanOverlayText.isEmpty() && drawingJson.isBlank() && stickersJson.isBlank()) {
-            _snackbarMessage.value = "Choose a photo/video or add text, stickers, or drawing."
+            val msg = "Choose a photo, video, or audio file, or add text, stickers, or drawing."
+            _snackbarMessage.value = msg
+            onError(msg)
             return
         }
         viewModelScope.launch {
             _isPostingStory.value = true
             try {
+                var resolvedMusicTag = musicTag.trim().take(80)
                 val (encodedMedia, resolvedMediaType) = if (uri != null) {
                     withContext(Dispatchers.IO) {
-                        val mime = context.contentResolver.getType(uri).orEmpty().lowercase()
-                        if (mime.startsWith("video/")) {
-                            MediaCompressor.encodeVideoStoryDataUri(context, uri)
-                        } else {
-                            MediaCompressor.encodeStoryImageDataUri(context, uri) to "image"
+                        when (MediaCompressor.detectStoryMediaKind(context, uri)) {
+                            MediaCompressor.StoryMediaKind.VIDEO -> MediaCompressor.encodeVideoStoryDataUri(context, uri)
+                            MediaCompressor.StoryMediaKind.AUDIO -> {
+                                if (resolvedMusicTag.isBlank()) {
+                                    resolvedMusicTag = MediaCompressor.extractAudioMetadataLabel(context, uri)
+                                }
+                                MediaCompressor.encodeAudioStoryDataUri(context, uri)
+                            }
+                            MediaCompressor.StoryMediaKind.IMAGE -> MediaCompressor.encodeStoryImageDataUri(context, uri) to "image"
                         }
                     }
                 } else {
                     "text_card:emerald" to "text"
                 }
                 if (encodedMedia == null) {
-                    _snackbarMessage.value = "Unable to process selected media."
+                    val msg = "Unable to process selected media. Try a smaller photo, video, or audio file."
+                    _snackbarMessage.value = msg
+                    onError(msg)
                     return@launch
                 }
                 repository.postStory(
@@ -2179,7 +2194,7 @@ class NomiChatViewModel(
                     caption = cleanCaption,
                     storyFont = StoryFontStyle.fromKey(storyFont).key,
                     mediaType = resolvedMediaType,
-                    musicTag = musicTag.trim().take(80),
+                    musicTag = resolvedMusicTag,
                     overlayText = cleanOverlayText.take(180),
                     overlayColorHex = overlayColorHex,
                     overlayYFraction = overlayYFraction.toDouble().coerceIn(0.12, 0.88),
@@ -2192,8 +2207,17 @@ class NomiChatViewModel(
                     _popupMessage.value = "Story posted for 24 hours"
                     onSuccess()
                 }.onFailure { err ->
-                    _snackbarMessage.value = err.localizedMessage ?: "Failed to post story."
+                    val msg = err.localizedMessage ?: "Failed to post story."
+                    _snackbarMessage.value = msg
+                    onError(msg)
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "postRichStory failed", e)
+                val msg = e.localizedMessage ?: "Unable to post story. Please try again."
+                _snackbarMessage.value = msg
+                onError(msg)
             } finally {
                 _isPostingStory.value = false
             }
@@ -2238,10 +2262,16 @@ class NomiChatViewModel(
         }
     }
 
+    private fun isCurrentUsersStory(story: StoryItem): Boolean {
+        val myHandle = (profileState.value as? UiState.Success)?.data?.username.orEmpty().trim()
+        return story.userId == currentUserId ||
+            (myHandle.isNotBlank() && story.authorUsername.equals(myHandle, ignoreCase = true))
+    }
+
     fun recordStoryView(story: StoryItem) {
         if (story.id.isBlank()) return
         _localSeenStoryIds.value = _localSeenStoryIds.value + story.id
-        if (story.userId != currentUserId && currentUserId !in story.viewedByUids) {
+        if (!isCurrentUsersStory(story) && currentUserId !in story.viewedByUids) {
             viewModelScope.launch {
                 repository.recordStoryView(currentUserId, story.id)
             }
@@ -2271,7 +2301,7 @@ class NomiChatViewModel(
                 storyId = story.id,
                 reactionEmoji = cleanEmoji
             )
-            if (story.userId != currentUserId) {
+            if (!isCurrentUsersStory(story)) {
                 repository.replyToStory(currentUserId, story, cleanEmoji)
             }
             _popupMessage.value = "Reacted $cleanEmoji to ${story.authorName}'s story"

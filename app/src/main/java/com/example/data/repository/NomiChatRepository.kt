@@ -4,6 +4,7 @@ import android.content.Context
 import com.example.data.local.LocalAuthOutcome
 import com.example.data.local.LocalAuthStore
 import com.example.data.model.ADMIN_GMAIL
+import com.example.data.model.isAdminEmail
 import com.example.data.model.AdminUserRecord
 import com.example.data.model.AuthFlowMode
 import com.example.data.model.ChatMessage
@@ -447,7 +448,7 @@ class NomiChatRepository(
                 uid = userId,
                 displayName = googleDisplayName.orEmpty().ifBlank { preferredDisplayName },
                 email = cleanEmail,
-                emailVerified = cleanEmail.equals(ADMIN_GMAIL, ignoreCase = true),
+                emailVerified = isAdminEmail(cleanEmail),
                 preferredUsername = preferredUsername,
                 preferredDob = preferredDob.ifBlank { "2000-01-01" }
             )
@@ -1299,7 +1300,7 @@ class NomiChatRepository(
         store.observeAdminUsers()
 
     override suspend fun ensureAdminConfigLocked(uid: String, email: String): Result<Unit> = runCatching {
-        if (!email.equals(ADMIN_GMAIL, ignoreCase = true)) {
+        if (!isAdminEmail(email)) {
             throw SecurityException("Admin access is locked to verified $ADMIN_GMAIL.")
         }
         store.setAccountVerifiedState(uid = uid, username = "", verified = true)
@@ -1841,7 +1842,7 @@ class NomiChatRepository(
                                 displayName = name,
                                 dob = dob,
                                 email = snap?.email.orEmpty(),
-                                emailVerified = snap?.verified == true && snap.email.equals(ADMIN_GMAIL, ignoreCase = true)
+                                emailVerified = snap?.verified == true && isAdminEmail(snap?.email)
                             )
                         } else if (restored is LocalAuthOutcome.Banned) {
                             val snap = store.getAccountSnapshot(cleanHandle)
@@ -1891,7 +1892,7 @@ class NomiChatRepository(
                         displayName = name,
                         dob = dob,
                         email = snap?.email.orEmpty(),
-                        emailVerified = snap?.verified == true && snap.email.equals(ADMIN_GMAIL, ignoreCase = true)
+                        emailVerified = snap?.verified == true && isAdminEmail(snap?.email)
                     )
                 }
                 is LocalAuthOutcome.Banned -> {
@@ -1937,11 +1938,14 @@ class NomiChatRepository(
                     put("provider", "google")
                 }
                 if (wsManager?.hasRemoteEndpoint() == true) {
-                    val rpcResp = wsManager.sendAuthRpc(
-                        eventType = WsEventType.AUTH_GOOGLE,
-                        userId = outcome.userId,
-                        payload = googlePayload
-                    )
+                    val rpcResp = runCatching {
+                        wsManager.sendAuthRpc(
+                            eventType = WsEventType.AUTH_GOOGLE,
+                            userId = outcome.userId,
+                            payload = googlePayload,
+                            timeoutMs = 2500L
+                        )
+                    }.getOrNull()
                     if (rpcResp != null && rpcResp.payload.optBoolean("ok", false)) {
                         val restored = store.restoreAccountFromRemoteSnapshot(rpcResp.payload)
                         if (restored is LocalAuthOutcome.Banned) {
@@ -2038,7 +2042,7 @@ class NomiChatRepository(
                         displayName = snap?.displayName?.ifBlank { resolvedHandle } ?: resolvedHandle,
                         dob = snap?.dob?.ifBlank { "2000-01-01" } ?: "2000-01-01",
                         email = snap?.email.orEmpty(),
-                        emailVerified = snap?.verified == true && snap.email.equals(ADMIN_GMAIL, ignoreCase = true)
+                        emailVerified = snap?.verified == true && isAdminEmail(snap?.email)
                     )
                 }
                 is LocalAuthOutcome.Banned -> {

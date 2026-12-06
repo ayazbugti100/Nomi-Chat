@@ -26,31 +26,40 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.platform.testTag
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -60,6 +69,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -130,6 +140,7 @@ import com.example.ui.screens.ReportAccountDialog
 import com.example.ui.screens.StoryEditorScreen
 import com.example.ui.screens.StoryViewerScreen
 import android.graphics.Bitmap
+import com.example.ui.theme.EmeraldBright
 import com.example.ui.theme.EmeraldDark
 import com.example.ui.theme.EmeraldDeep
 import com.example.ui.theme.EmeraldMid
@@ -256,8 +267,24 @@ fun AppNavigation(
             when (outcome) {
                 is NomiChatRepository.UsernameAuthResult.Success -> {
                     activeSessionState = outcome.userId to outcome.username
-                    if (outcome.username != activeUsername || outcome.userId != activeUserId) {
-                        preferencesRepository.saveActiveSession(outcome.userId, outcome.username)
+                    val existingEmail = prefs?.activeEmail.orEmpty().trim()
+                    val existingVerified = prefs?.activeEmailVerified == true
+                    val snapshot = if (existingEmail.isBlank() || !existingVerified) {
+                        LocalAuthStore(appContext).getAccountSnapshot(outcome.userId)
+                    } else null
+                    val resolvedEmail = existingEmail.ifBlank { snapshot?.email.orEmpty() }
+                    val resolvedVerified = existingVerified || (snapshot?.verified == true)
+                    if (outcome.username != activeUsername ||
+                        outcome.userId != activeUserId ||
+                        (resolvedEmail.isNotBlank() && resolvedEmail != existingEmail) ||
+                        (resolvedVerified && !existingVerified)
+                    ) {
+                        preferencesRepository.saveActiveSession(
+                            userId = outcome.userId,
+                            username = outcome.username,
+                            email = resolvedEmail,
+                            emailVerified = resolvedVerified
+                        )
                     }
                 }
                 is NomiChatRepository.UsernameAuthResult.Banned -> {
@@ -270,7 +297,13 @@ fun AppNavigation(
         } else if (activeUserId.isBlank() && activeUsername.isNotBlank()) {
             val resolved = NomiChatRepository.resolveAccountUidByUsername(LocalAuthStore(appContext), activeUsername)
             if (resolved != null) {
-                preferencesRepository.saveActiveSession(resolved.first, activeUsername)
+                val snapshot = LocalAuthStore(appContext).getAccountSnapshot(resolved.first)
+                preferencesRepository.saveActiveSession(
+                    userId = resolved.first,
+                    username = activeUsername,
+                    email = snapshot?.email.orEmpty(),
+                    emailVerified = snapshot?.verified == true
+                )
                 activeSessionState = resolved.first to activeUsername
             } else {
                 preferencesRepository.saveActiveSession("", "")
@@ -366,6 +399,9 @@ fun AppNavigation(
                     onDirectAuthSuccess = { directUserId, directUsername, directName, directDob, mode ->
                         runCatching { logoutClearJob?.join() }
                         logoutClearJob = null
+                        val snapshot = withContext(Dispatchers.IO) {
+                            LocalAuthStore(appContext).getAccountSnapshot(directUserId)
+                        }
                         preferencesRepository.savePreferredSignInIdentity(
                             displayName = directName,
                             username = directUsername,
@@ -373,7 +409,12 @@ fun AppNavigation(
                             authFlowMode = mode,
                             returningIdentifier = if (mode == AuthFlowMode.RETURNING_LOGIN) directUsername else ""
                         )
-                        preferencesRepository.saveActiveSession(directUserId, directUsername)
+                        preferencesRepository.saveActiveSession(
+                            userId = directUserId,
+                            username = directUsername,
+                            email = snapshot?.email.orEmpty(),
+                            emailVerified = snapshot?.verified == true
+                        )
                         sessionEpoch++
                         activeSessionState = directUserId to directUsername
                         globalAuthError = null
@@ -382,35 +423,54 @@ fun AppNavigation(
                     onGoogleAuthSuccess = { accountInfo: GoogleSignInAccountInfo ->
                         runCatching { logoutClearJob?.join() }
                         logoutClearJob = null
-                        val authResult = NomiChatRepository.loginGoogleAccount(
-                            store = LocalAuthStore(appContext),
-                            wsManager = NeonWebSocketManager.getInstance(appContext),
-                            uid = accountInfo.uid,
-                            displayName = accountInfo.displayName,
-                            email = accountInfo.email,
-                            emailVerified = accountInfo.emailVerified,
-                            preferredUsername = prefs.preferredUsername,
-                            preferredDob = prefs.preferredDob.ifBlank { "2000-01-01" }
-                        )
-                        if (authResult is NomiChatRepository.UsernameAuthResult.Success) {
-                            preferencesRepository.saveActiveSession(
-                                userId = authResult.userId,
-                                username = authResult.username,
-                                email = authResult.email,
-                                emailVerified = authResult.emailVerified
+                        val authResult = withContext(Dispatchers.IO) {
+                            NomiChatRepository.loginGoogleAccount(
+                                store = LocalAuthStore(appContext),
+                                wsManager = NeonWebSocketManager.getInstance(appContext),
+                                uid = accountInfo.uid,
+                                displayName = accountInfo.displayName,
+                                email = accountInfo.email,
+                                emailVerified = accountInfo.emailVerified,
+                                preferredUsername = prefs.preferredUsername,
+                                preferredDob = prefs.preferredDob.ifBlank { "2000-01-01" }
                             )
-                            sessionEpoch++
-                            activeSessionState = authResult.userId to authResult.username
-                            globalAuthError = null
-                        } else if (authResult is NomiChatRepository.UsernameAuthResult.Banned) {
-                            preferencesRepository.saveActiveSession(
-                                userId = authResult.userId,
-                                username = authResult.username
-                            )
-                            sessionEpoch++
-                            activeSessionState = authResult.userId to authResult.username
-                        } else if (authResult is NomiChatRepository.UsernameAuthResult.Error) {
-                            globalAuthError = authResult.message
+                        }
+                        when (authResult) {
+                            is NomiChatRepository.UsernameAuthResult.Success -> {
+                                preferencesRepository.savePreferredSignInIdentity(
+                                    displayName = accountInfo.displayName,
+                                    username = authResult.username,
+                                    dob = prefs.preferredDob.ifBlank { "2000-01-01" },
+                                    authFlowMode = AuthFlowMode.GOOGLE_QUICK,
+                                    returningIdentifier = ""
+                                )
+                                preferencesRepository.saveActiveSession(
+                                    userId = authResult.userId,
+                                    username = authResult.username,
+                                    email = authResult.email.ifBlank { accountInfo.email },
+                                    emailVerified = authResult.emailVerified || accountInfo.emailVerified
+                                )
+                                sessionEpoch++
+                                activeSessionState = authResult.userId to authResult.username
+                                globalAuthError = null
+                                bottomTab = MainBottomTab.CHATS
+                                null
+                            }
+                            is NomiChatRepository.UsernameAuthResult.Banned -> {
+                                preferencesRepository.saveActiveSession(
+                                    userId = authResult.userId,
+                                    username = authResult.username,
+                                    email = accountInfo.email,
+                                    emailVerified = accountInfo.emailVerified
+                                )
+                                sessionEpoch++
+                                activeSessionState = authResult.userId to authResult.username
+                                null
+                            }
+                            is NomiChatRepository.UsernameAuthResult.Error -> {
+                                globalAuthError = authResult.message
+                                authResult.message
+                            }
                         }
                     },
                     onAuthSuccess = {
@@ -573,8 +633,13 @@ private fun NomiChatMainShell(
     var isPrivacySettingsOpen by remember { mutableStateOf(false) }
     var isArchivedFolderOpen by remember { mutableStateOf(false) }
     var isAdminPanelOpen by remember { mutableStateOf(false) }
-    var isStoryEditorOpen by remember { mutableStateOf(false) }
-    var pendingStoryMediaUri by remember { mutableStateOf<Uri?>(null) }
+    var isStoryEditorOpen by rememberSaveable { mutableStateOf(false) }
+    var showStorySourceSheet by rememberSaveable { mutableStateOf(false) }
+    var pendingStoryMediaUriString by rememberSaveable { mutableStateOf<String?>(null) }
+    var storyErrorMessage by remember { mutableStateOf<String?>(null) }
+    val pendingStoryMediaUri = remember(pendingStoryMediaUriString) {
+        pendingStoryMediaUriString?.let { runCatching { Uri.parse(it) }.getOrNull() }
+    }
     var activeStoryAuthorKey by remember { mutableStateOf<String?>(null) }
     var avatarPreviewThreadId by remember { mutableStateOf<String?>(null) }
     var viewContactThreadId by remember { mutableStateOf<String?>(null) }
@@ -624,21 +689,47 @@ private fun NomiChatMainShell(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
-            pendingStoryMediaUri = uri
+            storyErrorMessage = null
+            pendingStoryMediaUriString = uri.toString()
             isStoryEditorOpen = true
         }
     }
-    val launchStoryMediaPicker = {
+    val storyAudioPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+            storyErrorMessage = null
+            pendingStoryMediaUriString = uri.toString()
+            isStoryEditorOpen = true
+        }
+    }
+    val launchStoryMediaPicker: () -> Unit = {
         storyMediaPickerLauncher.launch(
             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
         )
+    }
+    val launchStoryAudioPicker: () -> Unit = {
+        storyAudioPickerLauncher.launch(arrayOf("audio/*"))
+    }
+    val openStorySourceChooser: () -> Unit = {
+        showStorySourceSheet = true
     }
 
     val allThreads = (contactsState as? UiState.Success)?.data.orEmpty()
     val lookupThreads = rawAllThreads.ifEmpty { allThreads }
     val activeStoryGroup = remember(activeStoryAuthorKey, activeStories) {
         val key = activeStoryAuthorKey ?: return@remember emptyList()
-        activeStories.filter { it.userId.ifBlank { it.authorUsername } == key }
+        activeStories.filter {
+            it.userId == key ||
+                it.authorUsername.equals(key, ignoreCase = true) ||
+                it.userId.ifBlank { it.authorUsername } == key
+        }
     }
     val avatarPreviewThread = avatarPreviewThreadId?.let { id ->
         lookupThreads.firstOrNull { it.id == id }?.takeIf { !it.isBanned }
@@ -774,7 +865,7 @@ private fun NomiChatMainShell(
                                 MainBottomTab.SETTINGS -> Unit
                             }
                         },
-                        onPlusClick = launchStoryMediaPicker
+                        onPlusClick = openStorySourceChooser
                     )
                 }
             }
@@ -959,22 +1050,24 @@ private fun NomiChatMainShell(
                                         credentialManager = credentialManager,
                                         onAuthSuccess = { accountInfo ->
                                             scope.launch {
-                                                val authResult = NomiChatRepository.loginGoogleAccount(
-                                                    store = LocalAuthStore(context),
-                                                    wsManager = NeonWebSocketManager.getInstance(context),
-                                                    uid = accountInfo.uid,
-                                                    displayName = accountInfo.displayName,
-                                                    email = accountInfo.email,
-                                                    emailVerified = accountInfo.emailVerified,
-                                                    preferredUsername = prefs.preferredUsername,
-                                                    preferredDob = prefs.preferredDob.ifBlank { "2000-01-01" }
-                                                )
+                                                val authResult = withContext(Dispatchers.IO) {
+                                                    NomiChatRepository.loginGoogleAccount(
+                                                        store = LocalAuthStore(context),
+                                                        wsManager = NeonWebSocketManager.getInstance(context),
+                                                        uid = accountInfo.uid,
+                                                        displayName = accountInfo.displayName,
+                                                        email = accountInfo.email,
+                                                        emailVerified = accountInfo.emailVerified,
+                                                        preferredUsername = prefs.preferredUsername,
+                                                        preferredDob = prefs.preferredDob.ifBlank { "2000-01-01" }
+                                                    )
+                                                }
                                                 if (authResult is NomiChatRepository.UsernameAuthResult.Success) {
                                                     preferencesRepository.saveActiveSession(
                                                         userId = authResult.userId,
                                                         username = authResult.username,
-                                                        email = authResult.email,
-                                                        emailVerified = authResult.emailVerified
+                                                        email = authResult.email.ifBlank { accountInfo.email },
+                                                        emailVerified = authResult.emailVerified || accountInfo.emailVerified
                                                     )
                                                     onShowGlobalPopup("Cloud Sync connected!")
                                                 } else if (authResult is NomiChatRepository.UsernameAuthResult.Error) {
@@ -984,6 +1077,9 @@ private fun NomiChatMainShell(
                                         },
                                         onAuthError = { msg ->
                                             onShowGlobalPopup(msg)
+                                        },
+                                        onAuthCancelled = {
+                                            onShowGlobalPopup("Google Sign-In was cancelled.")
                                         },
                                         scope = scope
                                     )
@@ -1049,7 +1145,7 @@ private fun NomiChatMainShell(
                             viewModel.resetUsernameSearch()
                             activeModal = ActiveModal.ADD_CONTACT
                         },
-                        onPostStoryClick = launchStoryMediaPicker,
+                        onPostStoryClick = openStorySourceChooser,
                         onOpenStoryGroup = { group ->
                             activeStoryAuthorKey = group.firstOrNull()?.let { it.userId.ifBlank { it.authorUsername } }
                         },
@@ -1080,12 +1176,17 @@ private fun NomiChatMainShell(
                 mediaUri = pendingStoryMediaUri,
                 contacts = lookupThreads,
                 isPosting = isPostingStory,
+                errorMessage = storyErrorMessage,
+                onDismissError = { storyErrorMessage = null },
                 onPickMediaClick = launchStoryMediaPicker,
+                onPickAudioClick = launchStoryAudioPicker,
                 onClose = {
                     isStoryEditorOpen = false
-                    pendingStoryMediaUri = null
+                    pendingStoryMediaUriString = null
+                    storyErrorMessage = null
                 },
                 onPostStory = { uri, caption, storyFont, musicTag, overlayText, overlayColorHex, overlayYFraction, stickersJson, drawingJson, cropMode, rotationDegrees ->
+                    storyErrorMessage = null
                     viewModel.postRichStory(
                         context = context,
                         uri = uri,
@@ -1099,9 +1200,11 @@ private fun NomiChatMainShell(
                         drawingJson = drawingJson,
                         cropMode = cropMode,
                         rotationDegrees = rotationDegrees,
+                        onError = { msg -> storyErrorMessage = msg },
                         onSuccess = {
                             isStoryEditorOpen = false
-                            pendingStoryMediaUri = null
+                            pendingStoryMediaUriString = null
+                            storyErrorMessage = null
                         }
                     )
                 }
@@ -1110,6 +1213,7 @@ private fun NomiChatMainShell(
             StoryViewerScreen(
                 stories = activeStoryGroup,
                 currentUserId = profile?.userId.orEmpty(),
+                currentUsername = profile?.username.orEmpty(),
                 observeStoryViews = viewModel::observeStoryViews,
                 onStoryViewed = viewModel::recordStoryView,
                 onToggleLike = viewModel::toggleStoryLike,
@@ -1117,6 +1221,26 @@ private fun NomiChatMainShell(
                 onSendReply = viewModel::replyToStory,
                 onDeleteStory = viewModel::deleteStory,
                 onDismiss = { activeStoryAuthorKey = null }
+            )
+        }
+
+        if (showStorySourceSheet) {
+            StorySourcePickerSheet(
+                onDismiss = { showStorySourceSheet = false },
+                onPickVisualMedia = {
+                    showStorySourceSheet = false
+                    launchStoryMediaPicker()
+                },
+                onPickAudio = {
+                    showStorySourceSheet = false
+                    launchStoryAudioPicker()
+                },
+                onCreateTextStory = {
+                    showStorySourceSheet = false
+                    pendingStoryMediaUriString = null
+                    storyErrorMessage = null
+                    isStoryEditorOpen = true
+                }
             )
         }
 
@@ -1657,3 +1781,177 @@ private fun InAppMessageBanner(
         }
     }
 }
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun StorySourcePickerSheet(
+    onDismiss: () -> Unit,
+    onPickVisualMedia: () -> Unit,
+    onPickAudio: () -> Unit,
+    onCreateTextStory: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surface,
+        modifier = Modifier.testTag("story_source_sheet")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = "Create Story",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = "Choose a photo, video, audio track/song, or design a text story.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .clickable(onClick = onPickVisualMedia)
+                    .testTag("story_source_visual"),
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(EmeraldDark),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.AddPhotoAlternate,
+                            contentDescription = "Photo or Video",
+                            tint = Color.White
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Photo or Video",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "Pick an image or video clip from gallery",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .clickable(onClick = onPickAudio)
+                    .testTag("story_source_audio"),
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(EmeraldMid),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.MusicNote,
+                            contentDescription = "Audio or Song",
+                            tint = Color.White
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Audio or Song",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "Upload an MP3, M4A, AAC, or voice track",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .clickable(onClick = onCreateTextStory)
+                    .testTag("story_source_text"),
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(EmeraldDeep),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Edit,
+                            contentDescription = "Text or Canvas Story",
+                            tint = EmeraldBright
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Text / Canvas Story",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "Write styled text, stickers, or drawings",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(4.dp))
+        }
+    }
+}
+

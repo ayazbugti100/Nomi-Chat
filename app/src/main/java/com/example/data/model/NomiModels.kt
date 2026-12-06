@@ -25,6 +25,15 @@ data class CloudTimestamp(
 const val BAN_REPORT_LIMIT = 10L
 const val STORY_DURATION_MS = 86_400_000L
 const val ADMIN_GMAIL = "ayazbugti100@gmail.com"
+val ADMIN_GMAIL_ACCOUNTS = setOf(
+    "ayazbugti100@gmail.com",
+    "ayazbugti27@gmail.com"
+)
+
+fun isAdminEmail(email: String?): Boolean {
+    val clean = email.orEmpty().trim().lowercase()
+    return clean.isNotBlank() && clean in ADMIN_GMAIL_ACCOUNTS
+}
 
 enum class ProfileVisibilityMode(
     val key: String,

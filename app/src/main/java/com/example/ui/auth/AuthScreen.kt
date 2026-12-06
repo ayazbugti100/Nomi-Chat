@@ -129,7 +129,7 @@ fun AuthScreen(
         dob: String,
         authFlowMode: AuthFlowMode
     ) -> Unit = { _, _, _, _, _ -> },
-    onGoogleAuthSuccess: suspend (GoogleSignInAccountInfo) -> Unit = {},
+    onGoogleAuthSuccess: suspend (GoogleSignInAccountInfo) -> String? = { null },
     onAuthSuccess: () -> Unit,
     networkStatus: NetworkStatus = NetworkStatus()
 ) {
@@ -823,8 +823,12 @@ fun AuthScreen(
                                 onAuthSuccess = { accountInfo ->
                                     scope.launch {
                                         try {
-                                            onGoogleAuthSuccess(accountInfo)
-                                            onAuthSuccess()
+                                            val err = onGoogleAuthSuccess(accountInfo)
+                                            if (!err.isNullOrBlank()) {
+                                                errorMessage = err
+                                            } else {
+                                                onAuthSuccess()
+                                            }
                                         } catch (e: Exception) {
                                             errorMessage = e.localizedMessage ?: "Google Sign-In failed."
                                         } finally {

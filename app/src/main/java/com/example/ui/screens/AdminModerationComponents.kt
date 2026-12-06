@@ -68,6 +68,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.data.model.ADMIN_GMAIL
+import com.example.data.model.isAdminEmail
 import com.example.data.model.AdminUserRecord
 import com.example.data.model.ModerationAlert
 import com.example.ui.components.AvatarCircle
@@ -149,9 +150,8 @@ fun AdminModerationScreen(
 
     val nonAdminUsers = remember(users) {
         users.filter { user ->
-            val email = user.email.trim().lowercase()
             val handle = user.username.trim().lowercase()
-            email != ADMIN_GMAIL.lowercase() && handle != "ayaz_bugti"
+            !isAdminEmail(user.email) && handle != "ayaz_bugti"
         }
     }
 
@@ -165,11 +165,11 @@ fun AdminModerationScreen(
     val pendingAlerts = remember(alerts, usersByUid) {
         alerts.filter { alert ->
             if (alert.status != "pending") return@filter false
-            if (alert.reporterEmail.equals(ADMIN_GMAIL, ignoreCase = true) || alert.reporterUsername.equals("ayaz_bugti", ignoreCase = true)) return@filter false
+            if (isAdminEmail(alert.reporterEmail) || alert.reporterUsername.equals("ayaz_bugti", ignoreCase = true)) return@filter false
             val reportedUser = usersByUid[alert.reportedUid] ?: usersByUsername[alert.reportedUsername.lowercase()]
-            val reportedEmail = reportedUser?.email?.lowercase().orEmpty()
+            val reportedEmail = reportedUser?.email.orEmpty()
             val reportedHandle = alert.reportedUsername.lowercase()
-            reportedEmail != ADMIN_GMAIL.lowercase() && reportedHandle != "ayaz_bugti"
+            !isAdminEmail(reportedEmail) && reportedHandle != "ayaz_bugti"
         }
     }
 
@@ -205,7 +205,7 @@ fun AdminModerationScreen(
                 if (alert.status != "banned") return@filter false
                 if (alert.reportedUsername.equals("ayaz_bugti", ignoreCase = true)) return@filter false
                 val resolvedUser = usersByUid[alert.reportedUid] ?: usersByUsername[alert.reportedUsername.lowercase()]
-                if (resolvedUser != null && resolvedUser.email.equals(ADMIN_GMAIL, ignoreCase = true)) return@filter false
+                if (resolvedUser != null && isAdminEmail(resolvedUser.email)) return@filter false
                 true
             }
             .filter { alert ->
@@ -272,7 +272,7 @@ fun AdminModerationScreen(
         val nonAdminAlerts = alerts.filter { alert ->
             if (alert.reportedUsername.equals("ayaz_bugti", ignoreCase = true)) return@filter false
             val resolvedUser = usersByUid[alert.reportedUid] ?: usersByUsername[alert.reportedUsername.lowercase()]
-            if (resolvedUser != null && resolvedUser.email.equals(ADMIN_GMAIL, ignoreCase = true)) return@filter false
+            if (resolvedUser != null && isAdminEmail(resolvedUser.email)) return@filter false
             true
         }
         if (query.isBlank()) nonAdminAlerts
