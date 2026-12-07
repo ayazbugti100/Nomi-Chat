@@ -816,7 +816,9 @@ class NomiChatRepository(
         durationSec: Long,
         replyToText: String?,
         replyToSender: String?,
-        replyToMessageId: String?
+        replyToMessageId: String?,
+        isOneSeen: Boolean,
+        isOpened: Boolean
     ): Result<Unit> {
         val res = store.sendMessageWithDispatchSnapshot(
             usernameKey = userId,
@@ -830,7 +832,9 @@ class NomiChatRepository(
             durationSec = durationSec,
             replyToText = replyToText,
             replyToSender = replyToSender,
-            replyToMessageId = replyToMessageId
+            replyToMessageId = replyToMessageId,
+            isOneSeen = isOneSeen,
+            isOpened = isOpened
         )
         res.onSuccess { snapshot ->
             if (sender == "me") {
@@ -872,6 +876,10 @@ class NomiChatRepository(
                     put("replyToText", (sentMsg.replyToText ?: replyToText) ?: JSONObject.NULL)
                     put("replyToSender", (sentMsg.replyToSender ?: replyToSender) ?: JSONObject.NULL)
                     put("replyToMessageId", (sentMsg.replyToMessageId ?: replyToMessageId) ?: JSONObject.NULL)
+                    put("isOneSeen", sentMsg.isOneSeen)
+                    put("oneSeen", sentMsg.isOneSeen)
+                    put("isOpened", sentMsg.isOpened)
+                    put("opened", sentMsg.isOpened)
                 }
                 wsManager.sendOrQueue(
                     eventType = WsEventType.MESSAGE_SEND,
@@ -882,6 +890,43 @@ class NomiChatRepository(
             }
         }
         return res.map { }
+    }
+
+    override suspend fun markMessageOpened(
+        userId: String,
+        contactId: String,
+        messageId: String
+    ): Result<Unit> {
+        val msgSnapshot = store.getMessageSnapshot(userId, contactId, messageId)
+        val res = store.markMessageOpened(userId, contactId, messageId)
+        val thread = store.getThreadSnapshot(userId, contactId)
+        val peerTarget = thread?.peerUid?.ifBlank { thread.username }.orEmpty()
+        val readerHandle = resolveHandle(userId)
+        val senderMsgId = msgSnapshot?.senderMessageId?.takeIf { it.isNotBlank() }
+        wsManager.sendOrQueue(
+            eventType = WsEventType.MESSAGE_OPENED,
+            userId = userId,
+            payload = JSONObject().apply {
+                put("id", senderMsgId ?: messageId)
+                put("messageId", messageId)
+                if (senderMsgId != null) {
+                    put("senderMessageId", senderMsgId)
+                }
+                put("type", WsEventType.MESSAGE_OPENED)
+                put("contactId", thread?.id ?: contactId)
+                put("recipientUserId", peerTarget)
+                put("recipientUsername", thread?.username.orEmpty())
+                put("to", peerTarget)
+                put("target", peerTarget)
+                put("from", readerHandle)
+                put("senderUserId", userId)
+                put("senderUsername", readerHandle)
+                put("opened", true)
+                put("isOpened", true)
+            },
+            dedupeKey = "opened_${userId}_$messageId"
+        )
+        return res
     }
 
     override suspend fun deleteMessage(
@@ -1027,6 +1072,10 @@ class NomiChatRepository(
                     WsEventType.MESSAGE_RECEIPT,
                     WsEventType.MESSAGE_DELIVERED -> {
                         store.applyRemoteReceiptUpdate(envelope.payload)
+                    }
+                    WsEventType.MESSAGE_OPENED,
+                    "msg_opened" -> {
+                        store.applyRemoteMessageOpened(envelope.payload)
                     }
                     WsEventType.PROFILE_UPDATE,
                     WsEventType.PRIVACY_UPDATE,
@@ -1958,6 +2007,7 @@ class NomiChatRepository(
                     put("dob", outcome.dob)
                     put("provider", "google")
                 }
+                var activeLookupKey = outcome.userId
                 if (wsManager?.hasRemoteEndpoint() == true) {
                     val rpcResp = runCatching {
                         wsManager.sendAuthRpc(
@@ -1968,55 +2018,64 @@ class NomiChatRepository(
                         )
                     }.getOrNull()
                     if (rpcResp != null && rpcResp.payload.optBoolean("ok", false)) {
-                        val restored = store.restoreAccountFromRemoteSnapshot(rpcResp.payload)
-                        if (restored is LocalAuthOutcome.Banned) {
-                            val snap = store.getAccountSnapshot(outcome.userId)
-                            return UsernameAuthResult.Banned(
-                                userId = outcome.userId,
-                                username = snap?.username ?: outcome.username,
-                                displayName = snap?.displayName ?: outcome.displayName,
-                                photoData = snap?.photoData,
-                                message = restored.message
-                            )
+                        when (val restored = store.restoreAccountFromRemoteSnapshot(rpcResp.payload)) {
+                            is LocalAuthOutcome.Success -> {
+                                activeLookupKey = restored.username
+                            }
+                            is LocalAuthOutcome.Banned -> {
+                                val snap = store.getAccountSnapshot(outcome.userId)
+                                return UsernameAuthResult.Banned(
+                                    userId = snap?.userId?.ifBlank { outcome.userId } ?: outcome.userId,
+                                    username = snap?.username ?: outcome.username,
+                                    displayName = snap?.displayName ?: outcome.displayName,
+                                    photoData = snap?.photoData,
+                                    message = restored.message
+                                )
+                            }
+                            is LocalAuthOutcome.Error -> Unit
                         }
                     }
                 }
 
-                val snap = store.getAccountSnapshot(outcome.userId)
-                val fullSnapshot = store.exportAccountSnapshot(outcome.userId)
+                val snap = store.getAccountSnapshot(activeLookupKey)
+                val fullSnapshot = store.exportAccountSnapshot(activeLookupKey)
+                val resolvedUserId = snap?.userId?.ifBlank { outcome.userId } ?: outcome.userId
                 val resolvedHandle = snap?.username?.ifBlank { outcome.username } ?: outcome.username
                 val resolvedName = snap?.displayName?.ifBlank { outcome.displayName } ?: outcome.displayName
                 val resolvedDob = snap?.dob?.ifBlank { outcome.dob } ?: outcome.dob
+                val resolvedEmail = snap?.email?.ifBlank { email } ?: email
+                val resolvedVerified = (snap?.verified == true) || (emailVerified && isAdminEmail(resolvedEmail))
 
-                wsManager?.attachSession(outcome.userId, resolvedHandle, forceReconnect = true)
+                wsManager?.attachSession(resolvedUserId, resolvedHandle, forceReconnect = true)
                 wsManager?.sendOrQueue(
                     eventType = WsEventType.AUTH_GOOGLE,
-                    userId = outcome.userId,
+                    userId = resolvedUserId,
                     payload = googlePayload.apply {
+                        put("userId", resolvedUserId)
                         put("username", resolvedHandle)
                         put("displayName", resolvedName)
                         if (fullSnapshot != null) put("account", fullSnapshot)
                     },
-                    dedupeKey = "auth_google_${outcome.userId}"
+                    dedupeKey = "auth_google_$resolvedUserId"
                 )
                 if (fullSnapshot != null) {
                     wsManager?.sendOrQueue(
                         eventType = WsEventType.ACCOUNT_BACKUP,
-                        userId = outcome.userId,
+                        userId = resolvedUserId,
                         payload = JSONObject().apply {
-                            put("userId", outcome.userId)
+                            put("userId", resolvedUserId)
                             put("username", resolvedHandle)
                             put("account", fullSnapshot)
                             put("updatedAtSec", System.currentTimeMillis() / 1000L)
                         },
-                        dedupeKey = "backup_${outcome.userId}"
+                        dedupeKey = "backup_$resolvedUserId"
                     )
                 }
                 wsManager?.sendOrQueue(
                     eventType = WsEventType.PROFILE_UPDATE,
-                    userId = outcome.userId,
+                    userId = resolvedUserId,
                     payload = JSONObject().apply {
-                        put("userId", outcome.userId)
+                        put("userId", resolvedUserId)
                         put("username", resolvedHandle)
                         put("displayName", resolvedName)
                         put("dob", resolvedDob)
@@ -2024,18 +2083,19 @@ class NomiChatRepository(
                         put("photoData", snap?.photoData ?: JSONObject.NULL)
                         put("bannerData", snap?.bannerData ?: JSONObject.NULL)
                         put("online", true)
-                        put("verified", snap?.verified == true)
+                        put("verified", resolvedVerified)
                         put("updatedAtSec", System.currentTimeMillis() / 1000L)
                     },
-                    dedupeKey = "profile_${outcome.userId}"
+                    dedupeKey = "profile_$resolvedUserId"
                 )
-                wsManager?.requestBackendSync(outcome.userId)
+                wsManager?.requestBackendSync(resolvedUserId)
                 return outcome.copy(
+                    userId = resolvedUserId,
                     username = resolvedHandle,
                     displayName = resolvedName,
                     dob = resolvedDob,
-                    email = email,
-                    emailVerified = emailVerified
+                    email = resolvedEmail,
+                    emailVerified = emailVerified || resolvedVerified
                 )
             }
             return outcome

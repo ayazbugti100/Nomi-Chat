@@ -20,6 +20,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -148,8 +149,9 @@ fun ConversationScreen(
     onToggleSmartAi: (Boolean) -> Unit,
     onRequestSuggestions: () -> Unit,
     onDismissSuggestions: () -> Unit,
-    onSendMessage: (String) -> Unit,
-    onSendVoiceMessage: (String, Long) -> Unit = { _, _ -> },
+    onSendMessage: (String, Boolean) -> Unit,
+    onSendVoiceMessage: (String, Long, Boolean) -> Unit = { _, _, _ -> },
+    onMarkOneSeenOpened: (ChatMessage) -> Unit = {},
     onSendImageUri: (Uri) -> Unit = {},
     onSendCameraBitmap: (Bitmap) -> Unit = {},
     onSendFileUri: (Uri) -> Unit = {},
@@ -181,6 +183,9 @@ fun ConversationScreen(
     }
 
     var messageText by remember { mutableStateOf("") }
+    var isTextOneSeen by remember { mutableStateOf(false) }
+    var isVoiceOneSeen by remember { mutableStateOf(false) }
+    var activeOneSeenMessage by remember { mutableStateOf<ChatMessage?>(null) }
     var showEmojiPicker by remember { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showProfileDialog by remember { mutableStateOf(false) }
@@ -240,7 +245,8 @@ fun ConversationScreen(
     ) { granted ->
         if (granted) {
             val started = voiceNoteManager.startRecording { maxClip ->
-                onSendVoiceMessage(maxClip.mediaData, maxClip.durationSec)
+                onSendVoiceMessage(maxClip.mediaData, maxClip.durationSec, isVoiceOneSeen)
+                isVoiceOneSeen = false
             }
             if (!started) {
                 onShowNotice("Unable to start microphone recording.")
@@ -688,7 +694,8 @@ fun ConversationScreen(
                                 },
                                 onPreviewImage = { data -> previewImageData = data },
                                 onDeleteMessage = onDeleteMessage,
-                                onReplyMessage = onReplyMessage
+                                onReplyMessage = onReplyMessage,
+                                onOpenOneSeen = { activeOneSeenMessage = it }
                             )
                         }
 
@@ -819,7 +826,7 @@ fun ConversationScreen(
             }
         }
 
-        // WhatsApp-style Bottom Composer Bar (Emoji + Message + Pin + Camera + Mic/Send)
+        // WhatsApp-style Bottom Composer Bar (Emoji + Message + One-Seen + Camera + Mic/Send)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -827,19 +834,48 @@ fun ConversationScreen(
                 .padding(horizontal = 8.dp, vertical = 8.dp)
         ) {
             if (recordingState.isRecording) {
-                VoiceRecordingBar(
+                VoiceRecordingPopup(
                     recordingState = recordingState,
-                    onCancel = { voiceNoteManager.cancelRecording() },
+                    isOneSeen = isVoiceOneSeen,
+                    onToggleOneSeen = { isVoiceOneSeen = !isVoiceOneSeen },
+                    onCancel = {
+                        voiceNoteManager.cancelRecording()
+                        isVoiceOneSeen = false
+                    },
+                    onTogglePause = {
+                        voiceNoteManager.togglePauseRecording()
+                    },
                     onSend = {
                         val note = voiceNoteManager.stopAndEncode()
                         if (note != null) {
-                            onSendVoiceMessage(note.mediaData, note.durationSec)
+                            onSendVoiceMessage(note.mediaData, note.durationSec, isVoiceOneSeen)
                         } else {
                             onShowNotice("Voice note was too short.")
                         }
+                        isVoiceOneSeen = false
                     }
                 )
             } else {
+                val triggerVoiceRecording: () -> Unit = {
+                    val hasMicPerm = ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.RECORD_AUDIO
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (!hasMicPerm) {
+                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    } else {
+                        showEmojiPicker = false
+                        isVoiceOneSeen = false
+                        val started = voiceNoteManager.startRecording { maxClip ->
+                            onSendVoiceMessage(maxClip.mediaData, maxClip.durationSec, isVoiceOneSeen)
+                            isVoiceOneSeen = false
+                        }
+                        if (!started) {
+                            onShowNotice("Unable to start microphone recording.")
+                        }
+                    }
+                }
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.Bottom,
@@ -892,7 +928,7 @@ fun ConversationScreen(
                                 }
                                 BasicTextField(
                                     value = messageText,
-                                    onValueChange = { 
+                                    onValueChange = {
                                         if (!isMessagingDisabled) {
                                             messageText = it
                                             onUpdateTyping(it.isNotBlank())
@@ -910,20 +946,17 @@ fun ConversationScreen(
                                 )
                             }
 
-                            IconButton(
-                                onClick = {
-                                    if (!isMessagingDisabled) showAttachmentDialog = true
+                            OneSeenToggleButton(
+                                isActive = isTextOneSeen,
+                                onToggle = {
+                                    if (!isMessagingDisabled) {
+                                        isTextOneSeen = !isTextOneSeen
+                                    }
                                 },
-                                enabled = !isMessagingDisabled,
-                                modifier = Modifier.testTag("composer_attach_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.AttachFile,
-                                    contentDescription = "Attach media or file",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.rotate(35f)
-                                )
-                            }
+                                modifier = Modifier
+                                    .padding(horizontal = 4.dp)
+                                    .testTag("one_seen_toggle_button")
+                            )
 
                             if (messageText.isBlank()) {
                                 IconButton(
@@ -959,11 +992,13 @@ fun ConversationScreen(
                                 .background(if (!isMessagingDisabled) EmeraldVibrant else EmeraldMid.copy(alpha = 0.45f))
                                 .clickable(enabled = !isMessagingDisabled) {
                                     val toSend = messageText
+                                    val oneSeen = isTextOneSeen
                                     if (networkStatus.isConnected) {
                                         messageText = ""
+                                        isTextOneSeen = false
                                         showEmojiPicker = false
                                     }
-                                    onSendMessage(toSend)
+                                    onSendMessage(toSend, oneSeen)
                                 }
                                 .testTag("send_message_button"),
                             contentAlignment = Alignment.Center
@@ -981,36 +1016,23 @@ fun ConversationScreen(
                                 .size(48.dp)
                                 .clip(CircleShape)
                                 .background(if (!isMessagingDisabled) EmeraldVibrant else EmeraldMid.copy(alpha = 0.45f))
+                                .clickable(enabled = !isMessagingDisabled) {
+                                    triggerVoiceRecording()
+                                }
                                 .pointerInput(isMessagingDisabled) {
                                     if (isMessagingDisabled) return@pointerInput
-                                    detectTapGestures(
-                                        onPress = {
-                                            val hasMicPerm = ContextCompat.checkSelfPermission(
-                                                context,
-                                                Manifest.permission.RECORD_AUDIO
-                                            ) == PackageManager.PERMISSION_GRANTED
-                                            if (!hasMicPerm) {
-                                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                                                return@detectTapGestures
-                                            }
-                                            showEmojiPicker = false
-                                            val pressStart = System.currentTimeMillis()
-                                            val started = voiceNoteManager.startRecording { maxClip ->
-                                                onSendVoiceMessage(maxClip.mediaData, maxClip.durationSec)
-                                            }
-                                            if (!started) {
-                                                onShowNotice("Unable to start microphone recording.")
-                                                return@detectTapGestures
-                                            }
-                                            tryAwaitRelease()
-                                            val heldMs = System.currentTimeMillis() - pressStart
-                                            if (heldMs >= 900L && voiceNoteManager.recordingState.value.isRecording) {
-                                                val note = voiceNoteManager.stopAndEncode()
-                                                if (note != null) {
-                                                    onSendVoiceMessage(note.mediaData, note.durationSec)
-                                                } else {
-                                                    onShowNotice("Voice note was too short.")
-                                                }
+                                    var cumulativeDy = 0f
+                                    var triggered = false
+                                    detectVerticalDragGestures(
+                                        onDragStart = {
+                                            cumulativeDy = 0f
+                                            triggered = false
+                                        },
+                                        onVerticalDrag = { _, dragAmount ->
+                                            cumulativeDy += dragAmount
+                                            if (!triggered && cumulativeDy <= -18f) {
+                                                triggered = true
+                                                triggerVoiceRecording()
                                             }
                                         }
                                     )
@@ -1130,6 +1152,16 @@ fun ConversationScreen(
         ImageMessagePreviewDialog(
             mediaData = img,
             onDismiss = { previewImageData = null }
+        )
+    }
+
+    activeOneSeenMessage?.let { targetMsg ->
+        OneSeenViewerModal(
+            msg = targetMsg,
+            onCloseAndLock = { lockedMsg ->
+                onMarkOneSeenOpened(lockedMsg)
+                activeOneSeenMessage = null
+            }
         )
     }
 }

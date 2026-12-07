@@ -1284,7 +1284,7 @@ class NomiChatViewModel(
         }
     }
 
-    fun sendMessage(text: String) {
+    fun sendMessage(text: String, isOneSeen: Boolean = false) {
         val contact = activeContact.value ?: return
         if (contact.accountStatus == "banned") {
             _popupMessage.value = "This account is banned."
@@ -1310,7 +1310,8 @@ class NomiChatViewModel(
                 aiGenerated = false,
                 replyToText = replying?.text?.take(200),
                 replyToSender = replying?.sender?.let { if (it == "me") "You" else contact.name },
-                replyToMessageId = replying?.id
+                replyToMessageId = replying?.id,
+                isOneSeen = isOneSeen
             )
             result.onFailure { err ->
                 _snackbarMessage.value = err.localizedMessage ?: "Failed to send message."
@@ -1318,7 +1319,7 @@ class NomiChatViewModel(
         }
     }
 
-    fun sendVoiceMessage(mediaData: String, durationSec: Long) {
+    fun sendVoiceMessage(mediaData: String, durationSec: Long, isOneSeen: Boolean = false) {
         val contact = activeContact.value ?: return
         if (contact.accountStatus == "banned") {
             _popupMessage.value = "This account is banned."
@@ -1340,10 +1341,18 @@ class NomiChatViewModel(
                 aiGenerated = false,
                 messageType = "voice",
                 mediaData = mediaData,
-                durationSec = safeDuration
+                durationSec = safeDuration,
+                isOneSeen = isOneSeen
             ).onFailure { err ->
                 _snackbarMessage.value = err.localizedMessage ?: "Failed to send voice message."
             }
+        }
+    }
+
+    fun markMessageOpened(message: ChatMessage) {
+        val contact = activeContact.value ?: return
+        viewModelScope.launch {
+            repository.markMessageOpened(currentUserId, contact.id, message.id)
         }
     }
 

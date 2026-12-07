@@ -111,5 +111,7 @@
     <string name="profile_add_story">Add story</string>
     <string name="profile_view_story">View active story and views</string>
     <string name="profile_change_photo">Change profile photo</string>
+    <string name="avatar_menu_change_profile">Change Profile</string>
+    <string name="avatar_menu_add_story">Add Story</string>
 </resources>
 

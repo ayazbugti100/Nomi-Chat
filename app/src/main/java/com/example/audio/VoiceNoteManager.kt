@@ -19,6 +19,7 @@ import java.util.UUID
 
 data class VoiceRecordingUiState(
     val isRecording: Boolean = false,
+    val isPaused: Boolean = false,
     val elapsedSec: Long = 0L,
     val amplitudes: List<Float> = emptyList()
 )
@@ -51,6 +52,8 @@ class VoiceNoteManager(
     private var mediaRecorder: MediaRecorder? = null
     private var recordingFile: File? = null
     private var recordingStartMs: Long = 0L
+    private var pauseStartMs: Long = 0L
+    private var accumulatedPauseMs: Long = 0L
     private var recordingTickJob: Job? = null
 
     private var mediaPlayer: MediaPlayer? = null
@@ -82,8 +85,11 @@ class VoiceNoteManager(
             mediaRecorder = recorder
             recordingFile = outFile
             recordingStartMs = System.currentTimeMillis()
+            pauseStartMs = 0L
+            accumulatedPauseMs = 0L
             _recordingState.value = VoiceRecordingUiState(
                 isRecording = true,
+                isPaused = false,
                 elapsedSec = 0L,
                 amplitudes = emptyList()
             )
@@ -91,12 +97,14 @@ class VoiceNoteManager(
             recordingTickJob = scope.launch {
                 while (isActive && _recordingState.value.isRecording) {
                     delay(120L)
-                    val elapsedSec = ((System.currentTimeMillis() - recordingStartMs) / 1000L).coerceAtLeast(0L)
+                    if (_recordingState.value.isPaused) continue
+                    val now = System.currentTimeMillis()
+                    val totalActiveMs = (now - recordingStartMs) - accumulatedPauseMs
+                    val elapsedSec = (totalActiveMs / 1000L).coerceAtLeast(0L)
                     val amp = runCatching { mediaRecorder?.maxAmplitude ?: 0 }.getOrDefault(0)
                     val normalized = (amp / 18_000f).coerceIn(0.12f, 1f)
                     val updatedBars = (_recordingState.value.amplitudes + normalized).takeLast(28)
-                    _recordingState.value = VoiceRecordingUiState(
-                        isRecording = true,
+                    _recordingState.value = _recordingState.value.copy(
                         elapsedSec = elapsedSec,
                         amplitudes = updatedBars
                     )
@@ -117,12 +125,55 @@ class VoiceNoteManager(
         }
     }
 
+    fun togglePauseRecording() {
+        if (!_recordingState.value.isRecording) return
+        if (_recordingState.value.isPaused) {
+            resumeRecording()
+        } else {
+            pauseRecording()
+        }
+    }
+
+    fun pauseRecording() {
+        if (!_recordingState.value.isRecording || _recordingState.value.isPaused) return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                mediaRecorder?.pause()
+            }
+            pauseStartMs = System.currentTimeMillis()
+            _recordingState.value = _recordingState.value.copy(isPaused = true)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to pause voice recording", e)
+        }
+    }
+
+    fun resumeRecording() {
+        if (!_recordingState.value.isRecording || !_recordingState.value.isPaused) return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                mediaRecorder?.resume()
+            }
+            if (pauseStartMs > 0L) {
+                accumulatedPauseMs += (System.currentTimeMillis() - pauseStartMs)
+                pauseStartMs = 0L
+            }
+            _recordingState.value = _recordingState.value.copy(isPaused = false)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to resume voice recording", e)
+        }
+    }
+
     fun stopAndEncode(): RecordedVoiceNote? {
         recordingTickJob?.cancel()
         recordingTickJob = null
         val recorder = mediaRecorder
         val file = recordingFile
-        val elapsedSec = ((System.currentTimeMillis() - recordingStartMs) / 1000L).coerceAtLeast(1L)
+        if (pauseStartMs > 0L) {
+            accumulatedPauseMs += (System.currentTimeMillis() - pauseStartMs)
+            pauseStartMs = 0L
+        }
+        val totalActiveMs = (System.currentTimeMillis() - recordingStartMs) - accumulatedPauseMs
+        val elapsedSec = (totalActiveMs / 1000L).coerceAtLeast(1L)
         mediaRecorder = null
         recordingFile = null
         _recordingState.value = VoiceRecordingUiState()
@@ -160,6 +211,8 @@ class VoiceNoteManager(
     fun cancelRecording() {
         recordingTickJob?.cancel()
         recordingTickJob = null
+        pauseStartMs = 0L
+        accumulatedPauseMs = 0L
         runCatching { mediaRecorder?.stop() }
         runCatching { mediaRecorder?.release() }
         mediaRecorder = null

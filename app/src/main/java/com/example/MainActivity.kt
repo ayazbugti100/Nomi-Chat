@@ -438,9 +438,9 @@ fun AppNavigation(
                         when (authResult) {
                             is NomiChatRepository.UsernameAuthResult.Success -> {
                                 preferencesRepository.savePreferredSignInIdentity(
-                                    displayName = accountInfo.displayName,
+                                    displayName = authResult.displayName.ifBlank { accountInfo.displayName },
                                     username = authResult.username,
-                                    dob = prefs.preferredDob.ifBlank { "2000-01-01" },
+                                    dob = authResult.dob.ifBlank { prefs.preferredDob.ifBlank { "2000-01-01" } },
                                     authFlowMode = AuthFlowMode.GOOGLE_QUICK,
                                     returningIdentifier = ""
                                 )
@@ -907,8 +907,9 @@ private fun NomiChatMainShell(
                         onToggleSmartAi = viewModel::setSmartAiEnabled,
                         onRequestSuggestions = viewModel::requestQuickSuggestions,
                         onDismissSuggestions = viewModel::dismissQuickSuggestions,
-                        onSendMessage = viewModel::sendMessage,
-                        onSendVoiceMessage = viewModel::sendVoiceMessage,
+                        onSendMessage = { text, isOneSeen -> viewModel.sendMessage(text, isOneSeen) },
+                        onSendVoiceMessage = { mediaData, durationSec, isOneSeen -> viewModel.sendVoiceMessage(mediaData, durationSec, isOneSeen) },
+                        onMarkOneSeenOpened = viewModel::markMessageOpened,
                         onSendImageUri = { uri -> viewModel.sendImageMessageFromUri(context, uri) },
                         onSendCameraBitmap = viewModel::sendImageMessageFromBitmap,
                         onSendFileUri = { uri -> viewModel.sendFileAttachmentMessage(context, uri) },

@@ -63,15 +63,20 @@ import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.MoreHoriz
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Timer
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.audio.VoiceNoteManager
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.RadioButtonDefaults
@@ -95,6 +100,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.luminance
@@ -107,7 +113,9 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -286,7 +294,8 @@ fun MessageBubble(
     onSeekVoicePlayback: (ChatMessage, Float) -> Unit = { _, _ -> },
     onPreviewImage: (String) -> Unit = {},
     onDeleteMessage: (ChatMessage) -> Unit = {},
-    onReplyMessage: (ChatMessage) -> Unit = {}
+    onReplyMessage: (ChatMessage) -> Unit = {},
+    onOpenOneSeen: (ChatMessage) -> Unit = {}
 ) {
     val isMe = msg.sender == "me"
     val isDarkTheme = MaterialTheme.colorScheme.background.luminance() < 0.5f
@@ -333,7 +342,13 @@ fun MessageBubble(
             Surface(
                 modifier = Modifier
                     .widthIn(min = 96.dp, max = 304.dp)
-                    .clickable { showMessageMenu = true },
+                    .clickable {
+                        if (msg.isOneSeen && !msg.isOpened) {
+                            onOpenOneSeen(msg)
+                        } else {
+                            showMessageMenu = true
+                        }
+                    },
                 shape = bubbleShape,
                 color = bubbleColor,
                 border = if (isCurrentSearchMatch) BorderStroke(2.dp, Color(0xFFFFB300)) else null,
@@ -366,6 +381,13 @@ fun MessageBubble(
                         }
                     }
 
+                    if (msg.isOneSeen) {
+                        OneSeenMessagePill(
+                            msg = msg,
+                            primaryTextColor = primaryTextColor,
+                            onOpen = { onOpenOneSeen(msg) }
+                        )
+                    } else {
                     when (msg.messageType) {
                     "voice" -> {
                         val isThisPlaying = playbackState.playingMessageId == msg.id
@@ -614,6 +636,7 @@ fun MessageBubble(
                         )
                     }
                 }
+            }
 
                 Spacer(modifier = Modifier.height(3.dp))
                 Row(
@@ -1731,3 +1754,468 @@ fun ImageMessagePreviewDialog(
         }
     }
 }
+
+@Composable
+fun OneSeenToggleButton(
+    isActive: Boolean,
+    onToggle: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val activeColor = Color(0xFF25D366)
+    val inactiveColor = Color(0xFF54656F)
+    Box(
+        modifier = modifier
+            .size(36.dp)
+            .clip(CircleShape)
+            .background(if (isActive) activeColor.copy(alpha = 0.15f) else Color.Transparent)
+            .border(
+                width = 1.8.dp,
+                color = if (isActive) activeColor else inactiveColor.copy(alpha = 0.45f),
+                shape = CircleShape
+            )
+            .clickable(onClick = onToggle)
+            .testTag("one_seen_toggle_button"),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = "1",
+            color = if (isActive) activeColor else inactiveColor,
+            fontWeight = FontWeight.Bold,
+            fontSize = 15.sp,
+            textAlign = TextAlign.Center
+        )
+    }
+}
+
+@Composable
+fun OneSeenMessagePill(
+    msg: ChatMessage,
+    primaryTextColor: Color,
+    onOpen: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val isOpened = msg.isOpened
+    val greenColor = Color(0xFF00A884)
+    val openedColor = Color(0xFF8696A0)
+    val isVoice = msg.messageType == "voice"
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(enabled = !isOpened, onClick = onOpen)
+            .padding(horizontal = 4.dp, vertical = 4.dp)
+            .testTag("one_seen_pill_${msg.id}")
+    ) {
+        Box(
+            modifier = Modifier
+                .size(30.dp)
+                .clip(CircleShape)
+                .background(if (isOpened) Color.Transparent else greenColor.copy(alpha = 0.12f))
+                .border(
+                    width = 1.8.dp,
+                    color = if (isOpened) openedColor else greenColor,
+                    shape = CircleShape
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = "1",
+                color = if (isOpened) openedColor else greenColor,
+                fontWeight = FontWeight.Bold,
+                fontSize = 14.sp
+            )
+        }
+
+        Column {
+            Text(
+                text = if (isOpened) "Opened" else (if (isVoice) "Voice message" else "Message"),
+                color = if (isOpened) openedColor else primaryTextColor,
+                fontStyle = if (isOpened) FontStyle.Italic else FontStyle.Normal,
+                fontWeight = if (isOpened) FontWeight.Normal else FontWeight.SemiBold,
+                fontSize = 15.sp
+            )
+            if (!isOpened) {
+                Text(
+                    text = "View once",
+                    color = greenColor,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun VoiceRecordingPopup(
+    recordingState: VoiceRecordingUiState,
+    isOneSeen: Boolean,
+    onToggleOneSeen: () -> Unit,
+    onCancel: () -> Unit,
+    onTogglePause: () -> Unit,
+    onSend: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val bgColor = if (isDark) Color(0xFF1F2C34) else Color.White
+    val textColor = if (isDark) Color.White else Color(0xFF111B21)
+    val mutedColor = if (isDark) Color(0xFF8696A0) else Color(0xFF667781)
+
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("voice_recording_popup"),
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        color = bgColor,
+        shadowElevation = 12.dp
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            // Header: Timer + Red dot + One-Seen Toggle
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val infiniteTransition = rememberInfiniteTransition(label = "pulse")
+                    val pulseAlpha by infiniteTransition.animateFloat(
+                        initialValue = 0.3f,
+                        targetValue = 1f,
+                        animationSpec = infiniteRepeatable(
+                            animation = tween(600, easing = FastOutSlowInEasing),
+                            repeatMode = RepeatMode.Reverse
+                        ),
+                        label = "dot_alpha"
+                    )
+                    Box(
+                        modifier = Modifier
+                            .size(10.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (recordingState.isPaused) mutedColor
+                                else Color(0xFFEA4335).copy(alpha = pulseAlpha)
+                            )
+                    )
+                    Text(
+                        text = formatDurationTimer(recordingState.elapsedSec),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = textColor,
+                        fontWeight = FontWeight.Bold
+                    )
+                    if (recordingState.isPaused) {
+                        Text(
+                            text = "(Paused)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = mutedColor,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+
+                // One-Seen Toggle inside popup
+                OneSeenToggleButton(
+                    isActive = isOneSeen,
+                    onToggle = onToggleOneSeen,
+                    modifier = Modifier.testTag("voice_popup_one_seen_toggle")
+                )
+            }
+
+            // Live Waveform (24 bars)
+            val bars = remember(recordingState.amplitudes, recordingState.isPaused) {
+                val amps = recordingState.amplitudes
+                List(24) { idx ->
+                    if (idx < amps.size) amps[idx].coerceIn(0.15f, 1f)
+                    else 0.15f
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(36.dp)
+                    .padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                bars.forEach { ratio ->
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height((36.dp * ratio).coerceAtLeast(4.dp))
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(
+                                if (recordingState.isPaused) mutedColor.copy(alpha = 0.4f)
+                                else Color(0xFF00A884)
+                            )
+                    )
+                }
+            }
+
+            // Controls: Delete (Trash), Pause/Resume, Send
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                // Delete button
+                IconButton(
+                    onClick = onCancel,
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFFFDE8EC))
+                        .testTag("voice_record_delete_btn")
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.DeleteOutline,
+                        contentDescription = "Delete recording",
+                        tint = Color(0xFFE53935),
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+
+                // Pause / Resume button
+                Surface(
+                    onClick = onTogglePause,
+                    shape = RoundedCornerShape(20.dp),
+                    color = if (isDark) Color(0xFF2A3942) else Color(0xFFF0F2F5),
+                    border = BorderStroke(1.dp, if (isDark) Color(0xFF3B4A54) else Color(0xFFD1D7DB)),
+                    modifier = Modifier.testTag("voice_record_pause_btn")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = if (recordingState.isPaused) "▶  Resume" else "⏸  Pause",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = textColor,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+
+                // Send button
+                IconButton(
+                    onClick = onSend,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFF111B21))
+                        .testTag("voice_record_send_btn")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.Send,
+                        contentDescription = "Send voice note",
+                        tint = Color.White,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun OneSeenViewerModal(
+    msg: ChatMessage,
+    onCloseAndLock: (ChatMessage) -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val localVoiceManager = remember(context) { VoiceNoteManager(context, scope) }
+    val playbackState by localVoiceManager.playbackState.collectAsStateWithLifecycle()
+
+    DisposableEffect(msg.id) {
+        if (msg.messageType == "voice" && !msg.mediaData.isNullOrBlank()) {
+            localVoiceManager.togglePlayback(msg.id, msg.mediaData, msg.durationSec)
+        }
+        onDispose {
+            localVoiceManager.release()
+        }
+    }
+
+    Dialog(
+        onDismissRequest = { onCloseAndLock(msg) },
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color(0xF20B141A))
+                .padding(24.dp)
+                .testTag("one_seen_viewer_modal"),
+            contentAlignment = Alignment.Center
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.Center),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(24.dp)
+            ) {
+                // Top Badge
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = Color(0xFF25D366).copy(alpha = 0.15f),
+                    border = BorderStroke(1.dp, Color(0xFF25D366).copy(alpha = 0.4f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "①",
+                            color = Color(0xFF25D366),
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 14.sp
+                        )
+                        Text(
+                            text = "One-Seen Privacy • Disappears after closing",
+                            color = Color(0xFF25D366),
+                            fontWeight = FontWeight.Medium,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+
+                // Center Content: text, voice, or image
+                when (msg.messageType) {
+                    "voice" -> {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(16.dp),
+                            color = Color(0xFF1F2C34),
+                            border = BorderStroke(1.dp, Color(0xFF2A3942))
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(20.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(16.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    IconButton(
+                                        onClick = {
+                                            localVoiceManager.togglePlayback(msg.id, msg.mediaData, msg.durationSec)
+                                        },
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .clip(CircleShape)
+                                            .background(Color(0xFF25D366))
+                                    ) {
+                                        Icon(
+                                            imageVector = if (playbackState.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                            contentDescription = "Play/Pause",
+                                            tint = Color(0xFF111B21),
+                                            modifier = Modifier.size(24.dp)
+                                        )
+                                    }
+                                    Column {
+                                        Text(
+                                            text = "Playing One-Time Voice",
+                                            color = Color.White,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontSize = 16.sp
+                                        )
+                                        Text(
+                                            text = "${formatDurationTimer(playbackState.positionSec)} / ${formatDurationTimer(msg.durationSec)}",
+                                            color = Color(0xFF8696A0),
+                                            fontSize = 13.sp
+                                        )
+                                    }
+                                }
+
+                                LinearProgressIndicator(
+                                    progress = { playbackState.progress },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(4.dp)
+                                        .clip(RoundedCornerShape(2.dp)),
+                                    color = Color(0xFF25D366),
+                                    trackColor = Color(0xFF2A3942)
+                                )
+                            }
+                        }
+                    }
+
+                    "image" -> {
+                        val imageModel = remember(msg.mediaData) { resolveImageModel(msg.mediaData) }
+                        if (imageModel != null) {
+                            AsyncImage(
+                                model = imageModel,
+                                contentDescription = "One-Seen Photo",
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 380.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                            )
+                        }
+                    }
+
+                    else -> {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(16.dp),
+                            color = Color(0xFF1F2C34),
+                            border = BorderStroke(1.dp, Color(0xFF2A3942))
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(24.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = msg.text,
+                                    color = Color.White,
+                                    fontSize = 20.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Done Button (Locks the message permanently)
+                Button(
+                    onClick = { onCloseAndLock(msg) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .testTag("one_seen_done_lock_btn"),
+                    shape = RoundedCornerShape(25.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFF25D366),
+                        contentColor = Color(0xFF111B21)
+                    )
+                ) {
+                    Text(
+                        text = "Done (Lock Message)",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp
+                    )
+                }
+            }
+        }
+    }
+}
+

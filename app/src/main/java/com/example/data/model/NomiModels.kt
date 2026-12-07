@@ -442,6 +442,8 @@ data class ChatMessage(
     val timeLabel: String = "",
     val aiGenerated: Boolean = false,
     val receiptStatus: String = "sent",
+    val isOneSeen: Boolean = false,
+    val isOpened: Boolean = false,
     val senderMessageId: String? = null,
     val senderContactId: String? = null,
     val createdAt: CloudTimestamp? = null

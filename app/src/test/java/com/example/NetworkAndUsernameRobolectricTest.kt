@@ -289,7 +289,7 @@ class NetworkAndUsernameRobolectricTest {
                     onToggleSmartAi = {},
                     onRequestSuggestions = {},
                     onDismissSuggestions = {},
-                    onSendMessage = { sentText = it },
+                    onSendMessage = { text, _ -> sentText = text },
                     onReportContact = {},
                     onBack = {},
                     networkStatus = NetworkStatus(isConnected = false, transportLabel = "Offline")

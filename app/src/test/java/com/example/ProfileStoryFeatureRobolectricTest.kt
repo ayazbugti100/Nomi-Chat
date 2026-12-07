@@ -2,10 +2,13 @@ package com.example
 
 import android.content.Context
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.doubleClick
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.LocalAuthStore
 import com.example.data.model.STORY_DURATION_MS
@@ -50,7 +53,7 @@ class ProfileStoryFeatureRobolectricTest {
     }
 
     @Test
-    fun profileAvatarShowsRainbowRingAndOpensStoryWhenActive_andPlusOpensStoryPicker() {
+    fun profileAvatarHasCleanUiWithoutExternalBadgesOrViewsPill_andOpensContextMenuOnLongPress() {
         val now = System.currentTimeMillis()
         val activeStory = StoryItem(
             id = "st_profile_1",
@@ -66,6 +69,7 @@ class ProfileStoryFeatureRobolectricTest {
         )
         var openedStories: List<StoryItem>? = null
         var postClicked = false
+        var changePhotoClicked = false
 
         composeTestRule.setContent {
             NomiChatTheme(themeMode = ThemeMode.LIGHT) {
@@ -91,25 +95,82 @@ class ProfileStoryFeatureRobolectricTest {
                     onLogoutClick = {},
                     myStories = listOf(activeStory),
                     onOpenMyStory = { openedStories = it },
-                    onPostStoryClick = { postClicked = true }
+                    onPostStoryClick = { postClicked = true },
+                    onChangePhotoClick = { changePhotoClicked = true }
                 )
             }
         }
 
-        // 7-color rotating rainbow ring is present (animation active; do not stall on infinite clock)
+        // 7-color rotating rainbow ring is present; external '+' badge, camera badge, and views pill are absent
         composeTestRule.mainClock.autoAdvance = false
         composeTestRule.mainClock.advanceTimeBy(120L)
         composeTestRule.onNodeWithTag("story_rainbow_ring", useUnmergedTree = true).assertExists()
-        composeTestRule.onNodeWithTag("profile_active_story_pill").assertIsDisplayed()
-        composeTestRule.onNodeWithText("Story live • 2 views").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("profile_add_story_plus", useUnmergedTree = true).assertDoesNotExist()
+        composeTestRule.onNodeWithTag("change_photo_button", useUnmergedTree = true).assertDoesNotExist()
+        composeTestRule.onNodeWithTag("profile_active_story_pill", useUnmergedTree = true).assertDoesNotExist()
+        composeTestRule.onNodeWithText("Story live • 2 views").assertDoesNotExist()
 
-        // Tapping profile avatar opens story viewer instead of photo picker
+        // Single tap on profile avatar opens story viewer when story is active
         composeTestRule.onNodeWithTag("profile_avatar_button").performClick()
+        composeTestRule.mainClock.advanceTimeBy(450L)
+        composeTestRule.waitForIdle()
         assertEquals(listOf(activeStory), openedStories)
 
-        // Tapping '+' on profile avatar triggers story posting
-        composeTestRule.onNodeWithTag("profile_add_story_plus").performClick()
+        // Long-press opens floating context menu with Change Profile and Add Story
+        composeTestRule.onNodeWithTag("profile_avatar_button").performTouchInput { longClick() }
+        repeat(15) {
+            composeTestRule.mainClock.advanceTimeBy(32L)
+            composeTestRule.waitForIdle()
+        }
+        composeTestRule.onNodeWithTag("profile_avatar_context_menu").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Change Profile").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Add Story").assertIsDisplayed()
+
+        // Tapping Add Story triggers story upload flow
+        composeTestRule.onNodeWithTag("avatar_menu_add_story").performClick()
         assertTrue(postClicked)
+        assertFalse(changePhotoClicked)
+    }
+
+    @Test
+    fun profileAvatarDoubleTapOpensContextMenuAndTriggersChangeProfile() {
+        var changePhotoClicked = false
+
+        composeTestRule.setContent {
+            NomiChatTheme(themeMode = ThemeMode.LIGHT) {
+                ProfileScreen(
+                    profile = UserProfile(
+                        userId = "usr_ayaz",
+                        username = "ayaz",
+                        displayName = "Ayaz Bugti"
+                    ),
+                    themeMode = ThemeMode.LIGHT,
+                    notificationsEnabled = true,
+                    isAppLockEnabled = false,
+                    onBackToChats = {},
+                    onEditNameClick = {},
+                    onEditBioClick = {},
+                    onEditUsernameClick = {},
+                    onEditDobClick = {},
+                    onPhotoPicked = {},
+                    onOpenPasscodeSetup = {},
+                    onToggleNotifications = {},
+                    onOpenAppearancePicker = {},
+                    onOpenAddContact = {},
+                    onLogoutClick = {},
+                    myStories = emptyList(),
+                    onOpenMyStory = {},
+                    onPostStoryClick = {},
+                    onChangePhotoClick = { changePhotoClicked = true }
+                )
+            }
+        }
+
+        composeTestRule.onNodeWithTag("profile_avatar_button").performTouchInput { doubleClick() }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("profile_avatar_context_menu").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("avatar_menu_change_profile").performClick()
+        assertTrue(changePhotoClicked)
     }
 
     @Test

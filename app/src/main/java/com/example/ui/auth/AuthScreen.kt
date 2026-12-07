@@ -98,6 +98,7 @@ import com.example.ui.components.sanitizeUsernameInput
 import com.example.ui.screens.BanAppealSubmissionCard
 import com.example.ui.theme.ErrorContainerLight
 import com.example.ui.theme.ErrorRed
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -131,7 +132,14 @@ fun AuthScreen(
     ) -> Unit = { _, _, _, _, _ -> },
     onGoogleAuthSuccess: suspend (GoogleSignInAccountInfo) -> String? = { null },
     onAuthSuccess: () -> Unit,
-    networkStatus: NetworkStatus = NetworkStatus()
+    networkStatus: NetworkStatus = NetworkStatus(),
+    onCustomGoogleSignIn: (
+        (
+            onSuccess: (GoogleSignInAccountInfo) -> Unit,
+            onError: (String) -> Unit,
+            onCancelled: () -> Unit
+        ) -> Unit
+    )? = null
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -157,6 +165,7 @@ fun AuthScreen(
 
     var isLoading by remember { mutableStateOf(false) }
     var isGoogleLoading by remember { mutableStateOf(false) }
+    val isAuthBusy = isLoading || isGoogleLoading
     var errorMessage by remember(initialErrorMessage) { mutableStateOf(initialErrorMessage) }
     var showDatePicker by remember { mutableStateOf(false) }
     var signUpInvalidCharWarning by remember { mutableStateOf(false) }
@@ -261,23 +270,29 @@ fun AuthScreen(
                         AuthTabButton(
                             label = "Sign Up",
                             selected = activeTab == AuthTab.SIGN_UP,
+                            enabled = !isAuthBusy,
                             modifier = Modifier.weight(1f),
                             testTag = "auth_tab_signup",
                             onClick = {
-                                activeTab = AuthTab.SIGN_UP
-                                PendingAuthCredentials.clear()
-                                clearError()
+                                if (!isAuthBusy) {
+                                    activeTab = AuthTab.SIGN_UP
+                                    PendingAuthCredentials.clear()
+                                    clearError()
+                                }
                             }
                         )
                         AuthTabButton(
                             label = "Returning Login",
                             selected = activeTab == AuthTab.LOGIN,
+                            enabled = !isAuthBusy,
                             modifier = Modifier.weight(1f),
                             testTag = "auth_tab_login",
                             onClick = {
-                                activeTab = AuthTab.LOGIN
-                                PendingAuthCredentials.clear()
-                                clearError()
+                                if (!isAuthBusy) {
+                                    activeTab = AuthTab.LOGIN
+                                    PendingAuthCredentials.clear()
+                                    clearError()
+                                }
                             }
                         )
                     }
@@ -292,6 +307,7 @@ fun AuthScreen(
                         },
                         placeholder = "Full Name",
                         leadingIcon = Icons.Default.Person,
+                        enabled = !isAuthBusy,
                         testTag = "auth_display_name_input"
                     )
                     Spacer(modifier = Modifier.height(12.dp))
@@ -316,6 +332,7 @@ fun AuthScreen(
                         },
                         placeholder = "Username (Unique)",
                         leadingIcon = Icons.Default.AlternateEmail,
+                        enabled = !isAuthBusy,
                         trailingIcon = {
                             if (isSignUpUserValid) {
                                 Icon(
@@ -363,9 +380,11 @@ fun AuthScreen(
                         },
                         placeholder = "Date of Birth",
                         leadingIcon = Icons.Default.Cake,
+                        enabled = !isAuthBusy,
                         trailingIcon = {
                             IconButton(
-                                onClick = { showDatePicker = true },
+                                onClick = { if (!isAuthBusy) showDatePicker = true },
+                                enabled = !isAuthBusy,
                                 modifier = Modifier.testTag("auth_dob_picker_button")
                             ) {
                                 Icon(
@@ -389,6 +408,7 @@ fun AuthScreen(
                         placeholder = "Password",
                         leadingIcon = Icons.Default.Lock,
                         isPassword = !showSignupPassword,
+                        enabled = !isAuthBusy,
                         trailingIcon = {
                             IconButton(
                                 onClick = { showSignupPassword = !showSignupPassword },
@@ -415,6 +435,7 @@ fun AuthScreen(
                         placeholder = "Re-enter Password",
                         leadingIcon = Icons.Default.Lock,
                         isPassword = !showSignupRePassword,
+                        enabled = !isAuthBusy,
                         trailingIcon = {
                             IconButton(
                                 onClick = { showSignupRePassword = !showSignupRePassword },
@@ -459,6 +480,7 @@ fun AuthScreen(
                             },
                             placeholder = "Enter your username",
                             leadingIcon = Icons.Default.AlternateEmail,
+                            enabled = !isAuthBusy,
                             testTag = "auth_login_identifier_input"
                         )
                         Spacer(modifier = Modifier.height(16.dp))
@@ -479,6 +501,7 @@ fun AuthScreen(
                             placeholder = "Enter your password",
                             leadingIcon = Icons.Default.Lock,
                             isPassword = !showLoginPassword,
+                            enabled = !isAuthBusy,
                             trailingIcon = {
                                 IconButton(
                                     onClick = { showLoginPassword = !showLoginPassword },
@@ -604,6 +627,7 @@ fun AuthScreen(
 
                     Button(
                         onClick = {
+                            if (isAuthBusy) return@Button
                             if (activeTab == AuthTab.SIGN_UP) {
                                 val cleanName = displayName.trim()
                                 val cleanUser = NomiChatRepository.normalizeUsername(username)
@@ -632,8 +656,8 @@ fun AuthScreen(
                                     signUpShakeCount++
                                     return@Button
                                 }
-                                isLoading = true
                                 clearError()
+                                isLoading = true
                                 scope.launch {
                                     try {
                                         when (
@@ -656,48 +680,52 @@ fun AuthScreen(
                                                     outcome.dob,
                                                     AuthFlowMode.SIGN_UP
                                                 )
-                                                isLoading = false
                                             }
                                             is NomiChatRepository.UsernameAuthResult.Banned -> {
-                                                isLoading = false
                                                 errorMessage = outcome.message
                                                 bannedAppealUsername = outcome.username
                                                 bannedAppealUserId = outcome.userId
                                                 bannedAppealDisplayName = outcome.displayName
                                             }
                                             is NomiChatRepository.UsernameAuthResult.Error -> {
-                                                isLoading = false
                                                 val msg = outcome.message
                                                 if (msg.contains("PERMISSION_DENIED", ignoreCase = true) ||
                                                     msg.contains("Missing or insufficient permissions", ignoreCase = true)
                                                 ) {
                                                     val fallbackUid = PasswordHasher.generateUsernameUid()
-                                                    localAuthStore.signUpUser(cleanName, cleanUser, cleanDob, signupPassword, uid = fallbackUid)
-                                                    PendingAuthCredentials.clear()
-                                                    onDirectAuthSuccess(
-                                                        fallbackUid,
-                                                        cleanUser,
-                                                        cleanName,
-                                                        cleanDob,
-                                                        AuthFlowMode.SIGN_UP
-                                                    )
+                                                    when (val localRes = localAuthStore.signUpUser(cleanName, cleanUser, cleanDob, signupPassword, uid = fallbackUid)) {
+                                                        is com.example.data.local.LocalAuthOutcome.Success -> {
+                                                            PendingAuthCredentials.clear()
+                                                            onDirectAuthSuccess(
+                                                                fallbackUid,
+                                                                cleanUser,
+                                                                cleanName,
+                                                                cleanDob,
+                                                                AuthFlowMode.SIGN_UP
+                                                            )
+                                                        }
+                                                        is com.example.data.local.LocalAuthOutcome.Banned -> {
+                                                            errorMessage = localRes.message
+                                                        }
+                                                        is com.example.data.local.LocalAuthOutcome.Error -> {
+                                                            errorMessage = localRes.message
+                                                        }
+                                                    }
+                                                } else if (msg.contains("already taken", ignoreCase = true) ||
+                                                    msg.contains("already exists", ignoreCase = true)
+                                                ) {
+                                                    errorMessage = "$msg Please switch to Returning Login."
                                                 } else {
-                                                    errorMessage = outcome.message
+                                                    errorMessage = msg
                                                 }
                                             }
                                         }
+                                    } catch (e: CancellationException) {
+                                        throw e
                                     } catch (e: Exception) {
+                                        errorMessage = e.localizedMessage ?: "Unable to create account right now. Please try again."
+                                    } finally {
                                         isLoading = false
-                                        val fallbackUid = PasswordHasher.generateUsernameUid()
-                                        localAuthStore.signUpUser(cleanName, cleanUser, cleanDob, signupPassword, uid = fallbackUid)
-                                        PendingAuthCredentials.clear()
-                                        onDirectAuthSuccess(
-                                            fallbackUid,
-                                            cleanUser,
-                                            cleanName,
-                                            cleanDob,
-                                            AuthFlowMode.SIGN_UP
-                                        )
                                     }
                                 }
                             } else {
@@ -706,13 +734,18 @@ fun AuthScreen(
                                     errorMessage = "Please enter both username and password."
                                     return@Button
                                 }
+                                if (cleanUser.length < 2) {
+                                    errorMessage = "Username must be at least 2 characters."
+                                    loginShakeCount++
+                                    return@Button
+                                }
                                 if (!USERNAME_FORMAT_REGEX.matches(cleanUser)) {
                                     errorMessage = "Username cannot contain spaces or special characters."
                                     loginShakeCount++
                                     return@Button
                                 }
-                                isLoading = true
                                 clearError()
+                                isLoading = true
                                 scope.launch {
                                     try {
                                         val outcome = NomiChatRepository.loginUsernameAccount(
@@ -731,23 +764,23 @@ fun AuthScreen(
                                                     result.dob,
                                                     AuthFlowMode.RETURNING_LOGIN
                                                 )
-                                                isLoading = false
                                             }
                                             is NomiChatRepository.UsernameAuthResult.Banned -> {
-                                                isLoading = false
                                                 errorMessage = result.message
                                                 bannedAppealUsername = result.username
                                                 bannedAppealUserId = result.userId
                                                 bannedAppealDisplayName = result.displayName
                                             }
                                             is NomiChatRepository.UsernameAuthResult.Error -> {
-                                                isLoading = false
                                                 errorMessage = result.message
                                             }
                                         }
+                                    } catch (e: CancellationException) {
+                                        throw e
                                     } catch (e: Exception) {
-                                        isLoading = false
                                         errorMessage = e.localizedMessage ?: "Unable to log in."
+                                    } finally {
+                                        isLoading = false
                                     }
                                 }
                             }
@@ -815,36 +848,51 @@ fun AuthScreen(
 
                     OutlinedButton(
                         onClick = {
+                            if (isAuthBusy) return@OutlinedButton
                             clearError()
                             isGoogleLoading = true
-                            onGoogleSignInClicked(
-                                context = context,
-                                credentialManager = credentialManager,
-                                onAuthSuccess = { accountInfo ->
-                                    scope.launch {
-                                        try {
-                                            val err = onGoogleAuthSuccess(accountInfo)
-                                            if (!err.isNullOrBlank()) {
-                                                errorMessage = err
-                                            } else {
-                                                onAuthSuccess()
-                                            }
-                                        } catch (e: Exception) {
-                                            errorMessage = e.localizedMessage ?: "Google Sign-In failed."
-                                        } finally {
-                                            isGoogleLoading = false
+                            val handleGoogleSuccess: (GoogleSignInAccountInfo) -> Unit = { accountInfo ->
+                                scope.launch {
+                                    try {
+                                        val err = onGoogleAuthSuccess(accountInfo)
+                                        if (!err.isNullOrBlank()) {
+                                            errorMessage = err
+                                        } else {
+                                            onAuthSuccess()
                                         }
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (e: Exception) {
+                                        errorMessage = e.localizedMessage ?: "Google Sign-In failed."
+                                    } finally {
+                                        isGoogleLoading = false
                                     }
-                                },
-                                onAuthError = { msg ->
-                                    isGoogleLoading = false
-                                    errorMessage = msg
-                                },
-                                onAuthCancelled = {
-                                    isGoogleLoading = false
-                                },
-                                scope = scope
-                            )
+                                }
+                            }
+                            val handleGoogleError: (String) -> Unit = { msg ->
+                                isGoogleLoading = false
+                                errorMessage = msg
+                            }
+                            val handleGoogleCancelled: () -> Unit = {
+                                isGoogleLoading = false
+                                errorMessage = "Google Sign-In was cancelled. Tap Continue with Google to try again."
+                            }
+                            if (onCustomGoogleSignIn != null) {
+                                onCustomGoogleSignIn(
+                                    handleGoogleSuccess,
+                                    handleGoogleError,
+                                    handleGoogleCancelled
+                                )
+                            } else {
+                                onGoogleSignInClicked(
+                                    context = context,
+                                    credentialManager = credentialManager,
+                                    onAuthSuccess = handleGoogleSuccess,
+                                    onAuthError = handleGoogleError,
+                                    onAuthCancelled = handleGoogleCancelled,
+                                    scope = scope
+                                )
+                            }
                         },
                         enabled = !isLoading && !isGoogleLoading,
                         shape = RoundedCornerShape(14.dp),
@@ -1011,6 +1059,7 @@ private fun GoogleGLogoIcon(modifier: Modifier = Modifier) {
 private fun AuthTabButton(
     label: String,
     selected: Boolean,
+    enabled: Boolean = true,
     modifier: Modifier = Modifier,
     testTag: String,
     onClick: () -> Unit
@@ -1022,7 +1071,7 @@ private fun AuthTabButton(
         modifier = modifier
             .height(44.dp)
             .clip(RoundedCornerShape(11.dp))
-            .clickable(onClick = onClick)
+            .clickable(enabled = enabled, onClick = onClick)
             .testTag(testTag)
     ) {
         Box(
@@ -1035,7 +1084,11 @@ private fun AuthTabButton(
                 text = label,
                 fontSize = 14.5.sp,
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                color = if (selected) Color.White else Color(0xFF5B6660),
+                color = when {
+                    selected -> Color.White
+                    enabled -> Color(0xFF5B6660)
+                    else -> Color(0xFF9AA39E)
+                },
                 maxLines = 1
             )
         }
@@ -1049,6 +1102,7 @@ private fun NeonAuthInputField(
     placeholder: String,
     leadingIcon: ImageVector,
     isPassword: Boolean = false,
+    enabled: Boolean = true,
     trailingIcon: @Composable (() -> Unit)? = null,
     testTag: String
 ) {
@@ -1057,7 +1111,7 @@ private fun NeonAuthInputField(
 
     Surface(
         shape = RoundedCornerShape(14.dp),
-        color = Color(0xFFF4F7F5),
+        color = if (enabled) Color(0xFFF4F7F5) else Color(0xFFEAEEEC),
         border = BorderStroke(1.5.dp, borderColor),
         modifier = Modifier
             .fillMaxWidth()
@@ -1094,6 +1148,7 @@ private fun NeonAuthInputField(
                 BasicTextField(
                     value = value,
                     onValueChange = onValueChange,
+                    enabled = enabled,
                     singleLine = true,
                     textStyle = TextStyle(
                         fontSize = 14.5.sp,

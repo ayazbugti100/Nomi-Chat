@@ -164,8 +164,16 @@ interface NomiDataSource {
         durationSec: Long = 0L,
         replyToText: String? = null,
         replyToSender: String? = null,
-        replyToMessageId: String? = null
+        replyToMessageId: String? = null,
+        isOneSeen: Boolean = false,
+        isOpened: Boolean = false
     ): Result<Unit>
+
+    suspend fun markMessageOpened(
+        userId: String,
+        contactId: String,
+        messageId: String
+    ): Result<Unit> = Result.success(Unit)
 
     suspend fun deleteMessage(
         userId: String,

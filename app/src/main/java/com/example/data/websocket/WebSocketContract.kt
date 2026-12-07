@@ -25,6 +25,7 @@ object WsEventType {
     const val MESSAGE_DELIVERED = "message_delivered"
     const val MESSAGE_DELETE = "message_delete"
     const val MESSAGE_RECEIPT = "message_receipt"
+    const val MESSAGE_OPENED = "msg_opened"
 
     const val TYPING_STATUS = "typing_status"
     const val USER_PRESENCE = "user_presence"

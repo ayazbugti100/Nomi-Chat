@@ -258,7 +258,9 @@ class LocalAuthStore(val context: Context) {
             if (!PasswordHasher.verifyPassword(password, salt, expectedHash)) {
                 return@withContext LocalAuthOutcome.Error("Invalid username or password.")
             }
-            if (account.optString("accountStatus", "active") == "banned") {
+            if (account.optString("accountStatus", "active") == "banned" ||
+                account.optBoolean("bannedByAdmin", false)
+            ) {
                 return@withContext LocalAuthOutcome.Banned("Your account is banned.")
             }
             LocalAuthOutcome.Success(accountKey)
@@ -278,7 +280,9 @@ class LocalAuthStore(val context: Context) {
                 ?: return@withContext LocalAuthOutcome.Error("User not found.")
             val account = root.optJSONObject(accountKey)
                 ?: return@withContext LocalAuthOutcome.Error("User not found.")
-            if (account.optString("accountStatus", "active") == "banned") {
+            if (account.optString("accountStatus", "active") == "banned" ||
+                account.optBoolean("bannedByAdmin", false)
+            ) {
                 return@withContext LocalAuthOutcome.Banned("Your account is banned.")
             }
             LocalAuthOutcome.Success(accountKey)
@@ -1866,7 +1870,9 @@ class LocalAuthStore(val context: Context) {
         durationSec: Long = 0L,
         replyToText: String? = null,
         replyToSender: String? = null,
-        replyToMessageId: String? = null
+        replyToMessageId: String? = null,
+        isOneSeen: Boolean = false,
+        isOpened: Boolean = false
     ): Result<Unit> = sendMessageWithDispatchSnapshot(
         usernameKey = usernameKey,
         contactId = contactId,
@@ -1879,7 +1885,9 @@ class LocalAuthStore(val context: Context) {
         durationSec = durationSec,
         replyToText = replyToText,
         replyToSender = replyToSender,
-        replyToMessageId = replyToMessageId
+        replyToMessageId = replyToMessageId,
+        isOneSeen = isOneSeen,
+        isOpened = isOpened
     ).map { }
 
     suspend fun sendMessageWithDispatchSnapshot(
@@ -1894,7 +1902,9 @@ class LocalAuthStore(val context: Context) {
         durationSec: Long = 0L,
         replyToText: String? = null,
         replyToSender: String? = null,
-        replyToMessageId: String? = null
+        replyToMessageId: String? = null,
+        isOneSeen: Boolean = false,
+        isOpened: Boolean = false
     ): Result<LocalMessageDispatchSnapshot> = withContext(Dispatchers.IO) {
         runCatching {
             mutex.withLock {
@@ -1979,6 +1989,10 @@ class LocalAuthStore(val context: Context) {
                     put("timeLabel", timeLabel)
                     put("aiGenerated", aiGenerated)
                     put("receiptStatus", MessageReceiptStatus.SENT.key)
+                    put("isOneSeen", isOneSeen)
+                    put("oneSeen", isOneSeen)
+                    put("isOpened", isOpened)
+                    put("opened", isOpened)
                     put("createdAtSec", nowSec)
                     if (!replyToText.isNullOrBlank()) put("replyToText", replyToText) else put("replyToText", JSONObject.NULL)
                     if (!replyToSender.isNullOrBlank()) put("replyToSender", replyToSender) else put("replyToSender", JSONObject.NULL)
@@ -2033,7 +2047,9 @@ class LocalAuthStore(val context: Context) {
                                 replyToSender = replyToSender,
                                 replyToMessageId = replyToMessageId,
                                 senderMessageId = sentMsgId,
-                                senderContactId = effectiveContactId
+                                senderContactId = effectiveContactId,
+                                isOneSeen = isOneSeen,
+                                isOpened = isOpened
                             )
                             if (deliveredPeerContactId != null) {
                                 senderMsgJson.put("receiptStatus", MessageReceiptStatus.DELIVERED.key)
@@ -2086,7 +2102,9 @@ class LocalAuthStore(val context: Context) {
         replyToMessageId: String? = null,
         senderMessageId: String? = null,
         senderContactId: String? = null,
-        markReadIfContactId: String? = null
+        markReadIfContactId: String? = null,
+        isOneSeen: Boolean = false,
+        isOpened: Boolean = false
     ): String? {
         if (!senderMessageId.isNullOrBlank() && readDeletedMessageIdsSetUnlocked(peerAccount).contains(senderMessageId)) {
             return null
@@ -2289,6 +2307,10 @@ class LocalAuthStore(val context: Context) {
                 put("timeLabel", timeLabel)
                 put("aiGenerated", false)
                 put("receiptStatus", initialReceiptStatus)
+                put("isOneSeen", isOneSeen)
+                put("oneSeen", isOneSeen)
+                put("isOpened", isOpened)
+                put("opened", isOpened)
                 if (!senderMessageId.isNullOrBlank()) put("senderMessageId", senderMessageId)
                 if (!senderContactId.isNullOrBlank()) put("senderContactId", senderContactId)
                 put("senderPeerKey", senderKey)
@@ -3092,6 +3114,8 @@ class LocalAuthStore(val context: Context) {
             timeLabel = obj.optString("timeLabel", ""),
             aiGenerated = obj.optBoolean("aiGenerated", false),
             receiptStatus = obj.optString("receiptStatus", MessageReceiptStatus.SENT.key),
+            isOneSeen = obj.optBoolean("isOneSeen", obj.optBoolean("oneSeen", false)),
+            isOpened = obj.optBoolean("isOpened", obj.optBoolean("opened", false)),
             senderMessageId = if (obj.isNull("senderMessageId")) null else obj.optString("senderMessageId").takeIf { it.isNotBlank() },
             senderContactId = if (obj.isNull("senderContactId")) null else obj.optString("senderContactId").takeIf { it.isNotBlank() },
             createdAt = CloudTimestamp(obj.optLong("createdAtSec", 0L), 0)
@@ -3298,6 +3322,10 @@ class LocalAuthStore(val context: Context) {
             put("timeLabel", msg.timeLabel)
             put("aiGenerated", msg.aiGenerated)
             put("receiptStatus", msg.receiptStatus)
+            put("isOneSeen", msg.isOneSeen)
+            put("oneSeen", msg.isOneSeen)
+            put("isOpened", msg.isOpened)
+            put("opened", msg.isOpened)
             if (!msg.replyToText.isNullOrBlank()) put("replyToText", msg.replyToText) else put("replyToText", JSONObject.NULL)
             if (!msg.replyToSender.isNullOrBlank()) put("replyToSender", msg.replyToSender) else put("replyToSender", JSONObject.NULL)
             if (!msg.replyToMessageId.isNullOrBlank()) put("replyToMessageId", msg.replyToMessageId) else put("replyToMessageId", JSONObject.NULL)
@@ -3494,10 +3522,25 @@ class LocalAuthStore(val context: Context) {
             return@withContext LocalAuthOutcome.Error("Account Not Found")
         }
 
+        val rawEmail = accountObj.optCleanString("email")
+            .ifBlank { profileObj?.optCleanString("email").orEmpty() }
+            .ifBlank { payload.optCleanString("email") }
+
         val resolvedKey = mutex.withLock {
             val root = readRootUnlocked()
-            val existingKey = findAccountKeyByUsernameUnlocked(root, cleanHandle)
+            var existingKey = findAccountKeyByUsernameUnlocked(root, cleanHandle)
                 ?: findAccountKeyByUsernameUnlocked(root, rawUid)
+            if (existingKey == null && rawEmail.isNotBlank()) {
+                val keys = root.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val obj = root.optJSONObject(k) ?: continue
+                    if (obj.optString("email", "").equals(rawEmail, ignoreCase = true)) {
+                        existingKey = k
+                        break
+                    }
+                }
+            }
             val targetKey = existingKey ?: cleanHandle.ifBlank { rawUid }
             val current = root.optJSONObject(targetKey) ?: JSONObject()
 
@@ -3511,9 +3554,7 @@ class LocalAuthStore(val context: Context) {
             val bio = accountObj.optCleanString("bio")
                 .ifBlank { profileObj?.optCleanString("bio").orEmpty() }
                 .ifBlank { current.optCleanString("bio", "Dream Big... 💚") }
-            val email = accountObj.optCleanString("email")
-                .ifBlank { profileObj?.optCleanString("email").orEmpty() }
-                .ifBlank { current.optCleanString("email") }
+            val email = rawEmail.ifBlank { current.optCleanString("email") }
             val provider = accountObj.optCleanString("provider")
                 .ifBlank { current.optCleanString("provider", "username") }
             val status = accountObj.optCleanString("accountStatus")
@@ -3947,7 +3988,9 @@ class LocalAuthStore(val context: Context) {
                 replyToMessageId = payload.optNullableCleanString("replyToMessageId"),
                 senderMessageId = senderMsgId.takeIf { it.isNotBlank() },
                 senderContactId = senderContactId.takeIf { it.isNotBlank() },
-                markReadIfContactId = markReadIfContactId
+                markReadIfContactId = markReadIfContactId,
+                isOneSeen = payload.optBoolean("isOneSeen", payload.optBoolean("oneSeen", false)),
+                isOpened = payload.optBoolean("isOpened", payload.optBoolean("opened", false))
             ) ?: return@withLock null
             consolidateDuplicateChatThreadsUnlocked(root, resolvedKey, recipientAcc)
             val survivingContactId = resolveContactIdUnlocked(recipientAcc, deliveredContactId)
@@ -3960,6 +4003,152 @@ class LocalAuthStore(val context: Context) {
                 notifyStories = false
             )
             survivingContactId
+        }
+    }
+
+    suspend fun markMessageOpened(
+        usernameKey: String,
+        contactId: String,
+        messageId: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            mutex.withLock {
+                val root = readRootUnlocked()
+                val accountKey = findAccountKeyByUsernameUnlocked(root, usernameKey) ?: return@runCatching
+                val account = root.optJSONObject(accountKey) ?: return@runCatching
+                val effectiveContactId = resolveContactIdUnlocked(account, contactId)
+                val messagesObj = account.optJSONObject("messages") ?: return@runCatching
+
+                var changed = false
+                fun markInArray(arr: JSONArray?): Boolean {
+                    if (arr == null) return false
+                    var modified = false
+                    for (i in 0 until arr.length()) {
+                        val m = arr.optJSONObject(i) ?: continue
+                        if (m.optString("id") == messageId || m.optString("senderMessageId") == messageId) {
+                            m.put("isOpened", true)
+                            m.put("opened", true)
+                            modified = true
+                        }
+                    }
+                    return modified
+                }
+
+                if (markInArray(messagesObj.optJSONArray(effectiveContactId))) changed = true
+                if (markInArray(messagesObj.optJSONArray(contactId))) changed = true
+
+                // Also find peer contact to update peer account if local
+                val contacts = account.optJSONArray("contacts") ?: JSONArray()
+                var peerTarget = ""
+                for (i in 0 until contacts.length()) {
+                    val c = contacts.optJSONObject(i) ?: continue
+                    if (c.optString("id") == effectiveContactId || c.optString("id") == contactId) {
+                        peerTarget = c.optString("peerUid").ifBlank { c.optString("username") }
+                        break
+                    }
+                }
+                if (peerTarget.isNotBlank()) {
+                    val peerKey = findAccountKeyByUsernameUnlocked(root, peerTarget)
+                    if (peerKey != null && peerKey != accountKey) {
+                        val peerAcc = root.optJSONObject(peerKey)
+                        val peerMsgs = peerAcc?.optJSONObject("messages")
+                        if (peerMsgs != null) {
+                            val keys = peerMsgs.keys()
+                            while (keys.hasNext()) {
+                                val cId = keys.next()
+                                if (markInArray(peerMsgs.optJSONArray(cId))) {
+                                    root.put(peerKey, peerAcc)
+                                    changed = true
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (changed) {
+                    root.put(accountKey, account)
+                    writeRootUnlocked(
+                        root = root,
+                        notifyProfile = false,
+                        notifyContacts = false,
+                        notifyMessages = true,
+                        notifyStories = false
+                    )
+                }
+            }
+        }
+    }
+
+    suspend fun getMessageSnapshot(
+        usernameKey: String,
+        contactId: String,
+        messageId: String
+    ): ChatMessage? = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val root = readRootUnlocked()
+            val accountKey = findAccountKeyByUsernameUnlocked(root, usernameKey) ?: return@withLock null
+            val account = root.optJSONObject(accountKey) ?: return@withLock null
+            val effectiveContactId = resolveContactIdUnlocked(account, contactId)
+            val messagesObj = account.optJSONObject("messages") ?: return@withLock null
+            val candidates = listOf(effectiveContactId, contactId).distinct()
+            for (cId in candidates) {
+                val arr = messagesObj.optJSONArray(cId) ?: continue
+                for (i in 0 until arr.length()) {
+                    val m = arr.optJSONObject(i) ?: continue
+                    if (m.optString("id") == messageId || m.optString("senderMessageId") == messageId) {
+                        return@withLock jsonToChatMessage(m)
+                    }
+                }
+            }
+            null
+        }
+    }
+
+    suspend fun applyRemoteMessageOpened(payload: JSONObject) = withContext(Dispatchers.IO) {
+        val candidateMsgIds = listOf(
+            payload.optCleanString("id"),
+            payload.optCleanString("messageId"),
+            payload.optCleanString("senderMessageId")
+        ).filter { it.isNotBlank() }.distinct()
+        if (candidateMsgIds.isEmpty()) return@withContext
+        mutex.withLock {
+            val root = readRootUnlocked()
+            var anyChanged = false
+            val accKeys = root.keys()
+            while (accKeys.hasNext()) {
+                val aKey = accKeys.next()
+                val acc = root.optJSONObject(aKey) ?: continue
+                val msgsObj = acc.optJSONObject("messages") ?: continue
+                val cKeys = msgsObj.keys()
+                var accModified = false
+                while (cKeys.hasNext()) {
+                    val cId = cKeys.next()
+                    val arr = msgsObj.optJSONArray(cId) ?: continue
+                    for (i in 0 until arr.length()) {
+                        val m = arr.optJSONObject(i) ?: continue
+                        val localId = m.optString("id")
+                        val senderMsgId = m.optString("senderMessageId")
+                        if (localId in candidateMsgIds || senderMsgId in candidateMsgIds) {
+                            m.put("isOpened", true)
+                            m.put("opened", true)
+                            accModified = true
+                            anyChanged = true
+                        }
+                    }
+                }
+                if (accModified) {
+                    root.put(aKey, acc)
+                }
+            }
+            if (anyChanged) {
+                writeRootUnlocked(
+                    root = root,
+                    notifyProfile = false,
+                    notifyContacts = false,
+                    notifyMessages = true,
+                    notifyStories = false
+                )
+            }
         }
     }
 
@@ -5270,7 +5459,9 @@ class LocalNomiRepository(private val store: LocalAuthStore) : NomiDataSource {
         durationSec: Long,
         replyToText: String?,
         replyToSender: String?,
-        replyToMessageId: String?
+        replyToMessageId: String?,
+        isOneSeen: Boolean,
+        isOpened: Boolean
     ): Result<Unit> = store.sendMessage(
         usernameKey = userId,
         contactId = contactId,
@@ -5283,8 +5474,16 @@ class LocalNomiRepository(private val store: LocalAuthStore) : NomiDataSource {
         durationSec = durationSec,
         replyToText = replyToText,
         replyToSender = replyToSender,
-        replyToMessageId = replyToMessageId
+        replyToMessageId = replyToMessageId,
+        isOneSeen = isOneSeen,
+        isOpened = isOpened
     )
+
+    override suspend fun markMessageOpened(
+        userId: String,
+        contactId: String,
+        messageId: String
+    ): Result<Unit> = store.markMessageOpened(userId, contactId, messageId)
 
     override suspend fun deleteMessage(
         userId: String,

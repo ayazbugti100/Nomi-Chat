@@ -8,9 +8,10 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -53,7 +54,6 @@ import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Verified
-import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.QrCode
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -80,7 +80,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -161,11 +160,13 @@ fun ProfileScreen(
     myStories: List<StoryItem> = emptyList(),
     onOpenMyStory: (List<StoryItem>) -> Unit = {},
     onPostStoryClick: () -> Unit = {},
+    onChangePhotoClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     var isSearchVisible by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var moreMenuExpanded by remember { mutableStateOf(false) }
+    var showAvatarContextMenu by remember { mutableStateOf(false) }
 
     BackHandler {
         if (isSearchVisible) {
@@ -411,11 +412,12 @@ fun ProfileScreen(
                         )
 
                         val hasActiveStory = myStories.isNotEmpty()
-                        val totalStoryViews = remember(myStories) {
-                            myStories.flatMap { it.viewedByUids }
-                                .filter { it.isNotBlank() }
-                                .distinct()
-                                .size
+                        val openProfilePhotoPicker = {
+                            if (onChangePhotoClick != null) {
+                                onChangePhotoClick()
+                            } else {
+                                launchPhotoPicker()
+                            }
                         }
 
                         // Circular Profile Avatar + Set Name / Verified / @Username / Online status
@@ -426,6 +428,7 @@ fun ProfileScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(16.dp)
                         ) {
+                            @OptIn(ExperimentalFoundationApi::class)
                             Box(
                                 modifier = Modifier
                                     .size(98.dp)
@@ -441,13 +444,22 @@ fun ProfileScreen(
                                     modifier = Modifier
                                         .align(Alignment.Center)
                                         .clip(CircleShape)
-                                        .clickable(enabled = !isUploadingPhoto) {
-                                            if (hasActiveStory) {
-                                                onOpenMyStory(myStories)
-                                            } else {
-                                                launchPhotoPicker()
+                                        .combinedClickable(
+                                            enabled = !isUploadingPhoto,
+                                            onClick = {
+                                                if (hasActiveStory) {
+                                                    onOpenMyStory(myStories)
+                                                } else {
+                                                    openProfilePhotoPicker()
+                                                }
+                                            },
+                                            onLongClick = {
+                                                showAvatarContextMenu = true
+                                            },
+                                            onDoubleClick = {
+                                                showAvatarContextMenu = true
                                             }
-                                        }
+                                        )
                                         .testTag("profile_avatar_button")
                                 )
                                 if (isUploadingPhoto) {
@@ -468,44 +480,53 @@ fun ProfileScreen(
                                         )
                                     }
                                 }
-                                // Top-right '+' badge to post a 24h story directly from the profile avatar
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .size(28.dp)
-                                        .shadow(4.dp, CircleShape)
-                                        .clip(CircleShape)
-                                        .background(EmeraldMid)
-                                        .border(2.dp, MaterialTheme.colorScheme.surface, CircleShape)
-                                        .clickable(onClick = onPostStoryClick)
-                                        .testTag("profile_add_story_plus"),
-                                    contentAlignment = Alignment.Center
+
+                                DropdownMenu(
+                                    expanded = showAvatarContextMenu,
+                                    onDismissRequest = { showAvatarContextMenu = false },
+                                    modifier = Modifier.testTag("profile_avatar_context_menu")
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Add,
-                                        contentDescription = stringResource(R.string.profile_add_story),
-                                        tint = Color.White,
-                                        modifier = Modifier.size(16.dp)
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = stringResource(R.string.avatar_menu_change_profile),
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.Medium
+                                            )
+                                        },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Default.CameraAlt,
+                                                contentDescription = null,
+                                                tint = EmeraldDark
+                                            )
+                                        },
+                                        onClick = {
+                                            showAvatarContextMenu = false
+                                            openProfilePhotoPicker()
+                                        },
+                                        modifier = Modifier.testTag("avatar_menu_change_profile")
                                     )
-                                }
-                                // Green circular camera badge to change profile photo anytime
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.BottomEnd)
-                                        .size(32.dp)
-                                        .shadow(4.dp, CircleShape)
-                                        .clip(CircleShape)
-                                        .background(EmeraldBright)
-                                        .border(2.dp, MaterialTheme.colorScheme.surface, CircleShape)
-                                        .clickable(enabled = !isUploadingPhoto, onClick = launchPhotoPicker)
-                                        .testTag("change_photo_button"),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.CameraAlt,
-                                        contentDescription = stringResource(R.string.profile_change_photo),
-                                        tint = Color.White,
-                                        modifier = Modifier.size(16.dp)
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = stringResource(R.string.avatar_menu_add_story),
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.Medium
+                                            )
+                                        },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Default.Add,
+                                                contentDescription = null,
+                                                tint = EmeraldMid
+                                            )
+                                        },
+                                        onClick = {
+                                            showAvatarContextMenu = false
+                                            onPostStoryClick()
+                                        },
+                                        modifier = Modifier.testTag("avatar_menu_add_story")
                                     )
                                 }
                             }
@@ -617,37 +638,6 @@ fun ProfileScreen(
                                         },
                                         modifier = Modifier.testTag("profile_online_status_text")
                                     )
-                                }
-                                if (hasActiveStory) {
-                                    Surface(
-                                        modifier = Modifier
-                                            .padding(top = 4.dp)
-                                            .clip(RoundedCornerShape(14.dp))
-                                            .clickable { onOpenMyStory(myStories) }
-                                            .testTag("profile_active_story_pill"),
-                                        shape = RoundedCornerShape(14.dp),
-                                        color = EmeraldBright.copy(alpha = 0.14f),
-                                        border = BorderStroke(1.dp, EmeraldBright.copy(alpha = 0.35f))
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.Visibility,
-                                                contentDescription = stringResource(R.string.profile_view_story),
-                                                tint = EmeraldDark,
-                                                modifier = Modifier.size(14.dp)
-                                            )
-                                            Text(
-                                                text = "Story live • $totalStoryViews ${if (totalStoryViews == 1) "view" else "views"}",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = EmeraldDark
-                                            )
-                                        }
-                                    }
                                 }
                             }
                         }
