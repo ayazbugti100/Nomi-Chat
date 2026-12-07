@@ -875,7 +875,6 @@ fun AuthScreen(
                             }
                             val handleGoogleCancelled: () -> Unit = {
                                 isGoogleLoading = false
-                                errorMessage = "Google Sign-In was cancelled. Tap Continue with Google to try again."
                             }
                             if (onCustomGoogleSignIn != null) {
                                 onCustomGoogleSignIn(

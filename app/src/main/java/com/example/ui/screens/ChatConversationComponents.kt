@@ -10,9 +10,11 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
@@ -281,6 +283,7 @@ fun formatDurationTimer(seconds: Long): String {
     return "$mins:${secs.toString().padStart(2, '0')}"
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun MessageBubble(
     msg: ChatMessage,
@@ -342,13 +345,18 @@ fun MessageBubble(
             Surface(
                 modifier = Modifier
                     .widthIn(min = 96.dp, max = 304.dp)
-                    .clickable {
-                        if (msg.isOneSeen && !msg.isOpened) {
-                            onOpenOneSeen(msg)
-                        } else {
+                    .combinedClickable(
+                        onClick = {
+                            if (msg.isOneSeen && !msg.isOpened) {
+                                onOpenOneSeen(msg)
+                            } else {
+                                showMessageMenu = true
+                            }
+                        },
+                        onLongClick = {
                             showMessageMenu = true
                         }
-                    },
+                    ),
                 shape = bubbleShape,
                 color = bubbleColor,
                 border = if (isCurrentSearchMatch) BorderStroke(2.dp, Color(0xFFFFB300)) else null,
@@ -385,7 +393,8 @@ fun MessageBubble(
                         OneSeenMessagePill(
                             msg = msg,
                             primaryTextColor = primaryTextColor,
-                            onOpen = { onOpenOneSeen(msg) }
+                            onOpen = { onOpenOneSeen(msg) },
+                            onLongPress = { showMessageMenu = true }
                         )
                     } else {
                     when (msg.messageType) {
@@ -451,7 +460,10 @@ fun MessageBubble(
                                 modifier = Modifier
                                     .size(48.dp)
                                     .clip(CircleShape)
-                                    .clickable { onToggleVoicePlayback(msg) }
+                                    .combinedClickable(
+                                        onClick = { onToggleVoicePlayback(msg) },
+                                        onLongClick = { showMessageMenu = true }
+                                    )
                                     .testTag("voice_play_button_${msg.id}"),
                                 contentAlignment = Alignment.Center
                             ) {
@@ -562,7 +574,10 @@ fun MessageBubble(
                                         .fillMaxWidth()
                                         .heightIn(min = 130.dp, max = 240.dp)
                                         .clip(RoundedCornerShape(10.dp))
-                                        .clickable { msg.mediaData?.let(onPreviewImage) }
+                                        .combinedClickable(
+                                            onClick = { msg.mediaData?.let(onPreviewImage) },
+                                            onLongClick = { showMessageMenu = true }
+                                        )
                                 )
                             }
                             if (msg.text.isNotBlank() && msg.text != "📷 Photo") {
@@ -691,7 +706,8 @@ fun MessageBubble(
                     showMessageMenu = false
                     onReplyMessage(msg)
                 },
-                leadingIcon = { Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, tint = EmeraldMid) }
+                leadingIcon = { Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, tint = EmeraldMid) },
+                modifier = Modifier.testTag("message_reply_action_${msg.id}")
             )
             DropdownMenuItem(
                 text = { Text("Delete permanently", color = DangerRed) },
@@ -699,7 +715,8 @@ fun MessageBubble(
                     showMessageMenu = false
                     onDeleteMessage(msg)
                 },
-                leadingIcon = { Icon(Icons.Default.Delete, contentDescription = null, tint = DangerRed) }
+                leadingIcon = { Icon(Icons.Default.Delete, contentDescription = null, tint = DangerRed) },
+                modifier = Modifier.testTag("message_delete_action_${msg.id}")
             )
         }
     }
@@ -1787,11 +1804,13 @@ fun OneSeenToggleButton(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun OneSeenMessagePill(
     msg: ChatMessage,
     primaryTextColor: Color,
     onOpen: () -> Unit,
+    onLongPress: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val isOpened = msg.isOpened
@@ -1804,7 +1823,12 @@ fun OneSeenMessagePill(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         modifier = modifier
             .clip(RoundedCornerShape(12.dp))
-            .clickable(enabled = !isOpened, onClick = onOpen)
+            .combinedClickable(
+                onClick = {
+                    if (!isOpened) onOpen() else onLongPress()
+                },
+                onLongClick = onLongPress
+            )
             .padding(horizontal = 4.dp, vertical = 4.dp)
             .testTag("one_seen_pill_${msg.id}")
     ) {

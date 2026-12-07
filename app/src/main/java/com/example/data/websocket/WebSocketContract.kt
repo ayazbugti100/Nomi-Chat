@@ -90,7 +90,10 @@ data class WsEnvelope(
             .removePrefix("@")
             .lowercase()
         val recipientUser = payload.optCleanString("recipientUserId")
+            .ifBlank { payload.optCleanString("ownerAuthUid") }
+            .ifBlank { payload.optCleanString("ownerUid") }
         val recipientHandle = payload.optCleanString("recipientUsername")
+            .ifBlank { payload.optCleanString("ownerUsername") }
             .trim()
             .removePrefix("@")
             .lowercase()
@@ -170,10 +173,13 @@ data class WsEnvelope(
                     "message", "chat", "chat_message", "send_message", "new_message", "message_send",
                     "dm", "direct_message", "msg", "text", "voice", "image", "file", "call" -> WsEventType.MESSAGE_SEND
                     "delivered", "message_delivered" -> WsEventType.MESSAGE_DELIVERED
+                    "delete_message", "message_delete", "msg_delete", "message_deleted", "unsend" -> WsEventType.MESSAGE_DELETE
                     "read", "receipt", "message_receipt" -> WsEventType.MESSAGE_RECEIPT
                     "typing", "typing_status" -> WsEventType.TYPING_STATUS
                     "presence", "user_presence", "status" -> WsEventType.USER_PRESENCE
                     "contact_add", "add_contact", "friend_add" -> WsEventType.CONTACT_ADD
+                    "profile_chat_view", "profile_view", "view_profile" -> WsEventType.PROFILE_CHAT_VIEW
+                    "profile_chat_view_seen", "profile_view_seen", "views_seen" -> WsEventType.PROFILE_CHAT_VIEW_SEEN
                     "story", "story_post" -> WsEventType.STORY_POST
                     "story_view", "view_story" -> WsEventType.STORY_VIEW
                     "story_react", "react_story" -> WsEventType.STORY_REACT

@@ -76,7 +76,8 @@ class NomiChatViewModel(
     private val preferencesRepository: UserPreferencesRepository,
     private val currentUserId: String,
     private val networkObserver: NetworkConnectivityObserver? = null,
-    private val applicationContext: Context? = null
+    private val applicationContext: Context? = null,
+    private val webRtcMediaEngineFactory: (() -> com.example.webrtc.WebRtcMediaEngine)? = null
 ) : ViewModel() {
 
     val callCoordinator = com.example.webrtc.WebRtcCallCoordinator(
@@ -94,8 +95,10 @@ class NomiChatViewModel(
             repository.sendCallSignal(eventType, userId, payload)
         },
         mediaEngineFactory = {
-            val ctx = applicationContext ?: throw IllegalStateException("Context unavailable for WebRTC")
-            com.example.webrtc.AndroidWebRtcMediaEngine(ctx)
+            webRtcMediaEngineFactory?.invoke() ?: run {
+                val ctx = applicationContext ?: throw IllegalStateException("Context unavailable for WebRTC")
+                com.example.webrtc.AndroidWebRtcMediaEngine(ctx)
+            }
         },
         onCallSummaryLogged = { contactId, mediaType, durationSec, direction, outcomeText ->
             viewModelScope.launch {
@@ -115,19 +118,29 @@ class NomiChatViewModel(
     val callSessionState: StateFlow<CallSessionState> = callCoordinator.callState
 
     fun startVoiceCall(contact: ChatThread) {
-        if (contact.isBanned || contact.blocked) {
+        val targets = resolveTargetThreadsForDispatch(contact)
+        if (_selectedBroadcastRecipientIds.value.isNotEmpty() && targets.isEmpty()) {
+            _popupMessage.value = "Selected contacts or groups cannot be called."
+            return
+        }
+        if (targets.size == 1 && (targets.first().isBanned || targets.first().blocked)) {
             _popupMessage.value = "Cannot call a blocked or banned user."
             return
         }
-        callCoordinator.startOutgoingCall(contact, com.example.webrtc.CallMediaType.VOICE)
+        callCoordinator.startOutgoingBroadcastCall(targets, com.example.webrtc.CallMediaType.VOICE)
     }
 
     fun startVideoCall(contact: ChatThread) {
-        if (contact.isBanned || contact.blocked) {
+        val targets = resolveTargetThreadsForDispatch(contact)
+        if (_selectedBroadcastRecipientIds.value.isNotEmpty() && targets.isEmpty()) {
+            _popupMessage.value = "Selected contacts or groups cannot be called."
+            return
+        }
+        if (targets.size == 1 && (targets.first().isBanned || targets.first().blocked)) {
             _popupMessage.value = "Cannot call a blocked or banned user."
             return
         }
-        callCoordinator.startOutgoingCall(contact, com.example.webrtc.CallMediaType.VIDEO)
+        callCoordinator.startOutgoingBroadcastCall(targets, com.example.webrtc.CallMediaType.VIDEO)
     }
 
     fun endActiveCall() = callCoordinator.endActiveCall()
@@ -287,6 +300,9 @@ class NomiChatViewModel(
     private val _replyingToMessage = MutableStateFlow<ChatMessage?>(null)
     val replyingToMessage: StateFlow<ChatMessage?> = _replyingToMessage.asStateFlow()
 
+    private val _selectedBroadcastRecipientIds = MutableStateFlow<Set<String>>(emptySet())
+    val selectedBroadcastRecipientIds: StateFlow<Set<String>> = _selectedBroadcastRecipientIds.asStateFlow()
+
     private val _quickSuggestions = MutableStateFlow<List<String>>(emptyList())
     val quickSuggestions: StateFlow<List<String>> = _quickSuggestions.asStateFlow()
 
@@ -402,8 +418,39 @@ class NomiChatViewModel(
             initialValue = UiState.Loading
         )
 
+    val broadcastCandidateThreads: StateFlow<List<ChatThread>> = allContactsState
+        .map { state ->
+            (state as? UiState.Success)?.data.orEmpty()
+                .filter { !it.isBanned && !it.blocked }
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+            initialValue = emptyList()
+        )
+
+    fun setBroadcastRecipients(recipientIds: Set<String>) {
+        val validIds = broadcastCandidateThreads.value.map { it.id }.toSet()
+        _selectedBroadcastRecipientIds.value = if (validIds.isNotEmpty()) {
+            recipientIds.intersect(validIds)
+        } else {
+            recipientIds
+        }
+    }
+
+    fun clearBroadcastRecipients() {
+        _selectedBroadcastRecipientIds.value = emptySet()
+    }
+
+    private fun resolveTargetThreadsForDispatch(fallbackContact: ChatThread): List<ChatThread> {
+        val selectedIds = _selectedBroadcastRecipientIds.value
+        if (selectedIds.isEmpty()) return listOf(fallbackContact)
+        val available = (allContactsState.value as? UiState.Success)?.data.orEmpty()
+        return available.filter { it.id in selectedIds && !it.isBanned && !it.blocked }
+    }
+
     val viewTrackerState: StateFlow<ViewTrackerSummary> = combine(
-        repository.observeViewers(repository.currentAuthUid.orEmpty()),
+        repository.observeViewers(repository.currentAuthUid?.takeIf { it.isNotBlank() } ?: currentUserId),
         allContactsState,
         profileState
     ) { viewers, contactsState, _ ->
@@ -430,26 +477,31 @@ class NomiChatViewModel(
         )
     }.stateIn(
         scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        started = SharingStarted.Eagerly,
         initialValue = ViewTrackerSummary()
     )
 
     fun markAllProfileViewsSeen() {
-        val authUid = repository.currentAuthUid.orEmpty()
+        val ownerKey = repository.currentAuthUid?.takeIf { it.isNotBlank() } ?: currentUserId
         val summary = viewTrackerState.value
-        val unseenUids = summary.viewers.filter { !it.seenByOwner }.map { it.viewerUid }
-        if (authUid.isNotBlank() && unseenUids.isNotEmpty()) {
+        val unseenUids = summary.viewers
+            .filter { !it.seenByOwner }
+            .map { it.viewerUid.ifBlank { it.viewerUsername } }
+            .filter { it.isNotBlank() }
+        if (ownerKey.isNotBlank() && unseenUids.isNotEmpty()) {
             viewModelScope.launch {
-                repository.markAllViewsSeen(authUid, unseenUids)
+                repository.markAllViewsSeen(ownerKey, unseenUids)
             }
         }
     }
 
     fun trackProfileOrChatView(targetContact: ChatThread, viewType: String) {
-        val peerAuthUid = targetContact.peerUid.takeIf { it.isNotBlank() } ?: targetContact.id
+        if (targetContact.threadType == "group") return
+        val peerAuthUid = targetContact.peerUid.takeIf { it.isNotBlank() }
+            ?: targetContact.username.ifBlank { targetContact.id }
         val myProfile = (profileState.value as? UiState.Success)?.data
-        val myName = myProfile?.displayName ?: "Neon User"
-        val myUsername = myProfile?.username ?: currentUserId
+        val myName = myProfile?.displayName?.ifBlank { myProfile.username }.orEmpty().ifBlank { "Neon User" }
+        val myUsername = myProfile?.username?.ifBlank { currentUserId }.orEmpty().ifBlank { currentUserId }
         val myPhoto = myProfile?.photoData
 
         viewModelScope.launch {
@@ -459,7 +511,8 @@ class NomiChatViewModel(
                 viewerName = myName,
                 viewerUsername = myUsername,
                 viewerPhotoData = myPhoto,
-                viewType = viewType
+                viewType = viewType,
+                ownerUsername = targetContact.username
             )
         }
     }
@@ -1106,6 +1159,7 @@ class NomiChatViewModel(
         _activePeerKey.value = null
         _isContactTyping.value = false
         _quickSuggestions.value = emptyList()
+        _selectedBroadcastRecipientIds.value = emptySet()
         lastSuggestedMessageId = null
         if (!prevId.isNullOrBlank()) {
             viewModelScope.launch {
@@ -1286,12 +1340,19 @@ class NomiChatViewModel(
 
     fun sendMessage(text: String, isOneSeen: Boolean = false) {
         val contact = activeContact.value ?: return
-        if (contact.accountStatus == "banned") {
-            _popupMessage.value = "This account is banned."
-            return
-        }
-        if (contact.blocked) {
-            _popupMessage.value = "This user is blocked. Unblock to send messages."
+        val hasExplicitTargets = _selectedBroadcastRecipientIds.value.isNotEmpty()
+        val targets = resolveTargetThreadsForDispatch(contact)
+        if (!hasExplicitTargets) {
+            if (contact.accountStatus == "banned") {
+                _popupMessage.value = "This account is banned."
+                return
+            }
+            if (contact.blocked) {
+                _popupMessage.value = "This user is blocked. Unblock to send messages."
+                return
+            }
+        } else if (targets.isEmpty()) {
+            _popupMessage.value = "Select at least one active group or contact."
             return
         }
         val trimmed = text.trim()
@@ -1300,51 +1361,63 @@ class NomiChatViewModel(
         val replying = _replyingToMessage.value
         _replyingToMessage.value = null
         _quickSuggestions.value = emptyList()
+        val isSingleCurrentChat = targets.size == 1 && targets.first().id == contact.id
         viewModelScope.launch {
             typingJob?.cancel()
-            val result = repository.sendMessage(
-                userId = currentUserId,
-                contactId = contact.id,
-                sender = "me",
-                text = trimmed,
-                aiGenerated = false,
-                replyToText = replying?.text?.take(200),
-                replyToSender = replying?.sender?.let { if (it == "me") "You" else contact.name },
-                replyToMessageId = replying?.id,
-                isOneSeen = isOneSeen
-            )
-            result.onFailure { err ->
-                _snackbarMessage.value = err.localizedMessage ?: "Failed to send message."
+            for (target in targets) {
+                val result = repository.sendMessage(
+                    userId = currentUserId,
+                    contactId = target.id,
+                    sender = "me",
+                    text = trimmed,
+                    aiGenerated = false,
+                    replyToText = if (isSingleCurrentChat) replying?.text?.take(200) else null,
+                    replyToSender = if (isSingleCurrentChat) replying?.sender?.let { if (it == "me") "You" else contact.name } else null,
+                    replyToMessageId = if (isSingleCurrentChat) replying?.id else null,
+                    isOneSeen = isOneSeen
+                )
+                result.onFailure { err ->
+                    _snackbarMessage.value = err.localizedMessage ?: "Failed to send message."
+                }
             }
         }
     }
 
     fun sendVoiceMessage(mediaData: String, durationSec: Long, isOneSeen: Boolean = false) {
         val contact = activeContact.value ?: return
-        if (contact.accountStatus == "banned") {
-            _popupMessage.value = "This account is banned."
-            return
-        }
-        if (contact.blocked) {
-            _popupMessage.value = "This user is blocked. Unblock to send voice messages."
+        val hasExplicitTargets = _selectedBroadcastRecipientIds.value.isNotEmpty()
+        val targets = resolveTargetThreadsForDispatch(contact)
+        if (!hasExplicitTargets) {
+            if (contact.accountStatus == "banned") {
+                _popupMessage.value = "This account is banned."
+                return
+            }
+            if (contact.blocked) {
+                _popupMessage.value = "This user is blocked. Unblock to send voice messages."
+                return
+            }
+        } else if (targets.isEmpty()) {
+            _popupMessage.value = "Select at least one active group or contact."
             return
         }
         if (mediaData.isBlank()) return
         val safeDuration = durationSec.coerceIn(1L, 600L)
         _quickSuggestions.value = emptyList()
         viewModelScope.launch {
-            repository.sendMessage(
-                userId = currentUserId,
-                contactId = contact.id,
-                sender = "me",
-                text = "",
-                aiGenerated = false,
-                messageType = "voice",
-                mediaData = mediaData,
-                durationSec = safeDuration,
-                isOneSeen = isOneSeen
-            ).onFailure { err ->
-                _snackbarMessage.value = err.localizedMessage ?: "Failed to send voice message."
+            for (target in targets) {
+                repository.sendMessage(
+                    userId = currentUserId,
+                    contactId = target.id,
+                    sender = "me",
+                    text = "",
+                    aiGenerated = false,
+                    messageType = "voice",
+                    mediaData = mediaData,
+                    durationSec = safeDuration,
+                    isOneSeen = isOneSeen
+                ).onFailure { err ->
+                    _snackbarMessage.value = err.localizedMessage ?: "Failed to send voice message."
+                }
             }
         }
     }
@@ -1358,12 +1431,19 @@ class NomiChatViewModel(
 
     fun sendImageMessageFromUri(context: Context, uri: Uri) {
         val contact = activeContact.value ?: return
-        if (contact.accountStatus == "banned") {
-            _popupMessage.value = "This account is banned."
-            return
-        }
-        if (contact.blocked) {
-            _popupMessage.value = "This user is blocked. Unblock to send photos."
+        val hasExplicitTargets = _selectedBroadcastRecipientIds.value.isNotEmpty()
+        val targets = resolveTargetThreadsForDispatch(contact)
+        if (!hasExplicitTargets) {
+            if (contact.accountStatus == "banned") {
+                _popupMessage.value = "This account is banned."
+                return
+            }
+            if (contact.blocked) {
+                _popupMessage.value = "This user is blocked. Unblock to send photos."
+                return
+            }
+        } else if (targets.isEmpty()) {
+            _popupMessage.value = "Select at least one active group or contact."
             return
         }
         viewModelScope.launch {
@@ -1375,28 +1455,37 @@ class NomiChatViewModel(
                 return@launch
             }
             _quickSuggestions.value = emptyList()
-            repository.sendMessage(
-                userId = currentUserId,
-                contactId = contact.id,
-                sender = "me",
-                text = "📷 Photo",
-                aiGenerated = false,
-                messageType = "image",
-                mediaData = encoded
-            ).onFailure { err ->
-                _snackbarMessage.value = err.localizedMessage ?: "Failed to send photo."
+            for (target in targets) {
+                repository.sendMessage(
+                    userId = currentUserId,
+                    contactId = target.id,
+                    sender = "me",
+                    text = "📷 Photo",
+                    aiGenerated = false,
+                    messageType = "image",
+                    mediaData = encoded
+                ).onFailure { err ->
+                    _snackbarMessage.value = err.localizedMessage ?: "Failed to send photo."
+                }
             }
         }
     }
 
     fun sendImageMessageFromBitmap(bitmap: Bitmap) {
         val contact = activeContact.value ?: return
-        if (contact.accountStatus == "banned") {
-            _popupMessage.value = "This account is banned."
-            return
-        }
-        if (contact.blocked) {
-            _popupMessage.value = "This user is blocked. Unblock to send photos."
+        val hasExplicitTargets = _selectedBroadcastRecipientIds.value.isNotEmpty()
+        val targets = resolveTargetThreadsForDispatch(contact)
+        if (!hasExplicitTargets) {
+            if (contact.accountStatus == "banned") {
+                _popupMessage.value = "This account is banned."
+                return
+            }
+            if (contact.blocked) {
+                _popupMessage.value = "This user is blocked. Unblock to send photos."
+                return
+            }
+        } else if (targets.isEmpty()) {
+            _popupMessage.value = "Select at least one active group or contact."
             return
         }
         viewModelScope.launch {
@@ -1408,28 +1497,37 @@ class NomiChatViewModel(
                 return@launch
             }
             _quickSuggestions.value = emptyList()
-            repository.sendMessage(
-                userId = currentUserId,
-                contactId = contact.id,
-                sender = "me",
-                text = "📷 Photo",
-                aiGenerated = false,
-                messageType = "image",
-                mediaData = encoded
-            ).onFailure { err ->
-                _snackbarMessage.value = err.localizedMessage ?: "Failed to send photo."
+            for (target in targets) {
+                repository.sendMessage(
+                    userId = currentUserId,
+                    contactId = target.id,
+                    sender = "me",
+                    text = "📷 Photo",
+                    aiGenerated = false,
+                    messageType = "image",
+                    mediaData = encoded
+                ).onFailure { err ->
+                    _snackbarMessage.value = err.localizedMessage ?: "Failed to send photo."
+                }
             }
         }
     }
 
     fun sendFileAttachmentMessage(context: Context, uri: Uri) {
         val contact = activeContact.value ?: return
-        if (contact.accountStatus == "banned") {
-            _popupMessage.value = "This account is banned."
-            return
-        }
-        if (contact.blocked) {
-            _popupMessage.value = "This user is blocked. Unblock to send attachments."
+        val hasExplicitTargets = _selectedBroadcastRecipientIds.value.isNotEmpty()
+        val targets = resolveTargetThreadsForDispatch(contact)
+        if (!hasExplicitTargets) {
+            if (contact.accountStatus == "banned") {
+                _popupMessage.value = "This account is banned."
+                return
+            }
+            if (contact.blocked) {
+                _popupMessage.value = "This user is blocked. Unblock to send attachments."
+                return
+            }
+        } else if (targets.isEmpty()) {
+            _popupMessage.value = "Select at least one active group or contact."
             return
         }
         viewModelScope.launch {
@@ -1437,15 +1535,17 @@ class NomiChatViewModel(
                 MediaCompressor.resolveDisplayFileName(context, uri)
             }
             _quickSuggestions.value = emptyList()
-            repository.sendMessage(
-                userId = currentUserId,
-                contactId = contact.id,
-                sender = "me",
-                text = "📎 $fileName",
-                aiGenerated = false,
-                messageType = "file"
-            ).onFailure { err ->
-                _snackbarMessage.value = err.localizedMessage ?: "Failed to send attachment."
+            for (target in targets) {
+                repository.sendMessage(
+                    userId = currentUserId,
+                    contactId = target.id,
+                    sender = "me",
+                    text = "📎 $fileName",
+                    aiGenerated = false,
+                    messageType = "file"
+                ).onFailure { err ->
+                    _snackbarMessage.value = err.localizedMessage ?: "Failed to send attachment."
+                }
             }
         }
     }

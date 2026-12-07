@@ -61,7 +61,7 @@ class AuthAlgorithmRobolectricTest {
     }
 
     @Test
-    fun tabSwitchingIsLockedWhileGoogleAuthIsLoading_andShowsClearStatusOnCancel() {
+    fun tabSwitchingIsLockedWhileGoogleAuthIsLoading_andUnlocksWithoutFalseCancelAlert() {
         var triggerCancelled: (() -> Unit)? = null
 
         composeTestRule.setContent {
@@ -89,16 +89,13 @@ class AuthAlgorithmRobolectricTest {
         // Still on Sign Up tab (display name field remains present, login box is not shown)
         composeTestRule.onNodeWithTag("auth_display_name_input").performScrollTo().assertIsDisplayed()
 
-        // If user cancels Google flow, loading finishes cleanly AND displays clear inline message
+        // Cancelling Google picker finishes loading cleanly without showing a false cancellation error alert
         composeTestRule.runOnUiThread {
             triggerCancelled?.invoke()
         }
         composeTestRule.waitForIdle()
 
-        composeTestRule.onNodeWithTag("auth_error_banner").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithText(
-            "Google Sign-In was cancelled. Tap Continue with Google to try again."
-        ).assertIsDisplayed()
+        composeTestRule.onNodeWithTag("auth_error_banner").assertDoesNotExist()
 
         // Tabs unlock after completion
         composeTestRule.onNodeWithTag("auth_tab_login").performScrollTo().performClick()
@@ -295,5 +292,40 @@ class AuthAlgorithmRobolectricTest {
 
         assertEquals("ayazbugti27@gmail.com", receivedEmail)
         assertFalse(receivedEmail.isBlank())
+    }
+
+    @Test
+    fun smartGoogleAuth_runsNewRegistrationOnceThenSignsInDirectlyForExistingAccount() = runTest {
+        val store = LocalAuthStore(context)
+
+        // First selection -> account does not exist yet -> runs new-user registration flow
+        val regResult = NomiChatRepository.loginGoogleAccount(
+            store = store,
+            wsManager = null,
+            uid = "gusr_smart_1",
+            displayName = "Smart User",
+            email = "smartuser@gmail.com",
+            emailVerified = true
+        )
+        assertTrue(regResult is NomiChatRepository.UsernameAuthResult.Success)
+        val created = regResult as NomiChatRepository.UsernameAuthResult.Success
+        assertTrue(created.isNewUser)
+        assertEquals("smartuser", created.username)
+
+        // Second selection -> account already exists -> signs in directly (isNewUser = false)
+        val signInResult = NomiChatRepository.loginGoogleAccount(
+            store = store,
+            wsManager = null,
+            uid = "gusr_smart_1",
+            displayName = "Smart User Updated",
+            email = "smartuser@gmail.com",
+            emailVerified = true,
+            preferredUsername = "different_ignored_handle"
+        )
+        assertTrue(signInResult is NomiChatRepository.UsernameAuthResult.Success)
+        val signedIn = signInResult as NomiChatRepository.UsernameAuthResult.Success
+        assertFalse(signedIn.isNewUser)
+        assertEquals(created.userId, signedIn.userId)
+        assertEquals(created.username, signedIn.username)
     }
 }

@@ -1092,9 +1092,7 @@ private fun NomiChatMainShell(
                                         onAuthError = { msg ->
                                             onShowGlobalPopup(msg)
                                         },
-                                        onAuthCancelled = {
-                                            onShowGlobalPopup("Google Sign-In was cancelled.")
-                                        },
+                                        onAuthCancelled = {},
                                         scope = scope
                                     )
                                 }

@@ -12,6 +12,7 @@ import com.example.data.model.DirectoryLookupResult
 import com.example.data.model.IncomingMessageAlert
 import com.example.data.model.MessageReceiptStatus
 import com.example.data.model.ModerationAlert
+import com.example.data.model.ProfileChatViewRecord
 import com.example.data.model.ProfileVisibilityMode
 import com.example.data.model.ReportOutcome
 import com.example.data.model.STORY_DURATION_MS
@@ -82,6 +83,7 @@ class LocalAuthStore(val context: Context) {
         private val sharedContactsTick = MutableStateFlow(0L)
         private val sharedMessagesTick = MutableStateFlow(0L)
         private val sharedStoriesTick = MutableStateFlow(0L)
+        private val sharedProfileViewsTick = MutableStateFlow(0L)
         private val sharedModerationTick = MutableStateFlow(0L)
         private val sharedIncomingAlerts = MutableSharedFlow<IncomingMessageAlert>(extraBufferCapacity = 64)
         private const val MAX_DELETED_MESSAGE_IDS = 500
@@ -96,6 +98,7 @@ class LocalAuthStore(val context: Context) {
     private val contactsTick: MutableStateFlow<Long> get() = sharedContactsTick
     private val messagesTick: MutableStateFlow<Long> get() = sharedMessagesTick
     private val storiesTick: MutableStateFlow<Long> get() = sharedStoriesTick
+    private val profileViewsTick: MutableStateFlow<Long> get() = sharedProfileViewsTick
     private val moderationTick: MutableStateFlow<Long> get() = sharedModerationTick
     private val _incomingAlerts: MutableSharedFlow<IncomingMessageAlert> get() = sharedIncomingAlerts
     val incomingAlerts: Flow<IncomingMessageAlert> = sharedIncomingAlerts.asSharedFlow()
@@ -113,7 +116,8 @@ class LocalAuthStore(val context: Context) {
         notifyProfile: Boolean = true,
         notifyContacts: Boolean = true,
         notifyMessages: Boolean = true,
-        notifyStories: Boolean = true
+        notifyStories: Boolean = true,
+        notifyProfileViews: Boolean = notifyProfile
     ) {
         file.writeText(root.toString())
         changeTick.value = changeTick.value + 1L
@@ -121,6 +125,7 @@ class LocalAuthStore(val context: Context) {
         if (notifyContacts) contactsTick.value = contactsTick.value + 1L
         if (notifyMessages) messagesTick.value = messagesTick.value + 1L
         if (notifyStories) storiesTick.value = storiesTick.value + 1L
+        if (notifyProfileViews) profileViewsTick.value = profileViewsTick.value + 1L
     }
 
     private fun readRetiredUsernamesUnlocked(): MutableSet<String> {
@@ -226,6 +231,7 @@ class LocalAuthStore(val context: Context) {
                 put("messages", JSONObject())
                 put("deletedIds", JSONArray())
                 put("stories", JSONArray())
+                put("profileViews", JSONArray())
             }
 
             root.put(user, accountJson)
@@ -3133,31 +3139,121 @@ class LocalAuthStore(val context: Context) {
                 val accountKey = findAccountKeyByUsernameUnlocked(root, usernameKey) ?: return@runCatching
                 val account = root.optJSONObject(accountKey) ?: return@runCatching
                 val effectiveContactId = resolveContactIdUnlocked(account, contactId)
-                val messagesObj = account.optJSONObject("messages") ?: return@runCatching
-                val msgArr = messagesObj.optJSONArray(effectiveContactId)
-                    ?: messagesObj.optJSONArray(contactId)
-                    ?: return@runCatching
-                val newArr = JSONArray()
-                val idsToRecord = mutableListOf(messageId)
-                var removed = false
-                for (i in 0 until msgArr.length()) {
-                    val m = msgArr.optJSONObject(i) ?: continue
-                    val mId = m.optString("id")
-                    val sId = m.optString("senderMessageId")
-                    if (mId == messageId || (sId.isNotBlank() && sId == messageId)) {
-                        if (mId.isNotBlank()) idsToRecord.add(mId)
-                        if (sId.isNotBlank()) idsToRecord.add(sId)
-                        removed = true
-                    } else {
-                        newArr.put(m)
+                val messagesObj = account.optJSONObject("messages") ?: JSONObject()
+
+                var targetContactUid = ""
+                var targetContactHandle = ""
+                val contactsArr = account.optJSONArray("contacts")
+                if (contactsArr != null) {
+                    for (i in 0 until contactsArr.length()) {
+                        val c = contactsArr.optJSONObject(i) ?: continue
+                        val cid = c.optString("id")
+                        if (cid == effectiveContactId || cid == contactId) {
+                            targetContactUid = c.optString("peerUid", "")
+                            targetContactHandle = c.optString("username", "")
+                            break
+                        }
                     }
                 }
+
+                val idsToRecord = linkedSetOf(messageId)
+                var removedCaller = false
+                for (cidKey in listOf(effectiveContactId, contactId).distinct()) {
+                    val msgArr = messagesObj.optJSONArray(cidKey) ?: continue
+                    val newArr = JSONArray()
+                    var changedCid = false
+                    for (i in 0 until msgArr.length()) {
+                        val m = msgArr.optJSONObject(i) ?: continue
+                        val mId = m.optString("id")
+                        val sId = m.optString("senderMessageId")
+                        if (mId == messageId || (sId.isNotBlank() && sId == messageId)) {
+                            if (mId.isNotBlank()) idsToRecord.add(mId)
+                            if (sId.isNotBlank()) idsToRecord.add(sId)
+                            changedCid = true
+                            removedCaller = true
+                        } else {
+                            newArr.put(m)
+                        }
+                    }
+                    if (changedCid) {
+                        messagesObj.put(cidKey, newArr)
+                        refreshContactPreviewFromMessagesUnlocked(account, cidKey)
+                    }
+                }
+
+                val prevCallerDeletedCount = account.optJSONArray("deletedMessageIds")?.length() ?: 0
                 recordDeletedMessageIdsUnlocked(account, idsToRecord)
-                if (removed) {
-                    messagesObj.put(effectiveContactId, newArr)
+                val callerDeletedChanged = (account.optJSONArray("deletedMessageIds")?.length() ?: 0) != prevCallerDeletedCount
+                if (removedCaller) {
                     account.put("messages", messagesObj)
-                    refreshContactPreviewFromMessagesUnlocked(account, effectiveContactId)
+                }
+                if (removedCaller || callerDeletedChanged) {
                     root.put(accountKey, account)
+                }
+
+                // Mirror permanent deletion to the matching local peer account (and any peer holding matching message IDs)
+                var peerModified = false
+                val explicitPeerKeys = buildSet {
+                    if (targetContactUid.isNotBlank()) {
+                        findAccountKeyByUsernameUnlocked(root, targetContactUid)?.let { add(it) }
+                    }
+                    if (targetContactHandle.isNotBlank()) {
+                        findAccountKeyByUsernameUnlocked(root, targetContactHandle)?.let { add(it) }
+                    }
+                }
+                val rootKeys = root.keys()
+                while (rootKeys.hasNext()) {
+                    val peerKey = rootKeys.next()
+                    if (peerKey == accountKey) continue
+                    val peerAcc = root.optJSONObject(peerKey) ?: continue
+                    val peerMsgsObj = peerAcc.optJSONObject("messages")
+                    var thisPeerChanged = false
+                    val touchedPeerCids = mutableListOf<String>()
+                    if (peerMsgsObj != null) {
+                        val peerMsgKeys = peerMsgsObj.keys()
+                        while (peerMsgKeys.hasNext()) {
+                            val pCid = peerMsgKeys.next()
+                            val pArr = peerMsgsObj.optJSONArray(pCid) ?: continue
+                            val pNewArr = JSONArray()
+                            var changedInPeerThread = false
+                            for (i in 0 until pArr.length()) {
+                                val pm = pArr.optJSONObject(i) ?: continue
+                                val pmId = pm.optString("id")
+                                val psId = pm.optString("senderMessageId")
+                                if (idsToRecord.contains(pmId) || (psId.isNotBlank() && idsToRecord.contains(psId))) {
+                                    changedInPeerThread = true
+                                    thisPeerChanged = true
+                                    if (pmId.isNotBlank()) idsToRecord.add(pmId)
+                                    if (psId.isNotBlank()) idsToRecord.add(psId)
+                                } else {
+                                    pNewArr.put(pm)
+                                }
+                            }
+                            if (changedInPeerThread) {
+                                peerMsgsObj.put(pCid, pNewArr)
+                                touchedPeerCids.add(pCid)
+                            }
+                        }
+                    }
+                    val isExplicitPeer = explicitPeerKeys.contains(peerKey)
+                    if (thisPeerChanged || isExplicitPeer) {
+                        val prevPeerDelCount = peerAcc.optJSONArray("deletedMessageIds")?.length() ?: 0
+                        recordDeletedMessageIdsUnlocked(peerAcc, idsToRecord)
+                        val peerDelChanged = (peerAcc.optJSONArray("deletedMessageIds")?.length() ?: 0) != prevPeerDelCount
+                        for (pCid in touchedPeerCids) {
+                            refreshContactPreviewFromMessagesUnlocked(peerAcc, pCid)
+                        }
+                        if (thisPeerChanged && peerMsgsObj != null) {
+                            peerAcc.put("messages", peerMsgsObj)
+                        }
+                        if (thisPeerChanged || peerDelChanged) {
+                            root.put(peerKey, peerAcc)
+                            peerModified = true
+                        }
+                    }
+                }
+
+                if (removedCaller || callerDeletedChanged || peerModified) {
                     writeRootUnlocked(
                         root = root,
                         notifyProfile = false,
@@ -3335,7 +3431,104 @@ class LocalAuthStore(val context: Context) {
         }
     }
 
-    suspend fun upsertGoogleAccount(
+    private fun findExistingGoogleKeyUnlocked(root: JSONObject, uid: String, email: String): String? {
+        val cleanUid = uid.trim()
+        val cleanEmail = email.trim()
+        var existingKey: String? = if (cleanUid.isNotBlank()) findAccountKeyByUsernameUnlocked(root, cleanUid) else null
+        if (existingKey == null && cleanEmail.isNotBlank()) {
+            val keys = root.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val obj = root.optJSONObject(k) ?: continue
+                if (obj.optString("email", "").equals(cleanEmail, ignoreCase = true)) {
+                    existingKey = k
+                    break
+                }
+            }
+        }
+        return existingKey
+    }
+
+    private fun buildExistingGoogleAuthResultUnlocked(
+        root: JSONObject,
+        existingKey: String,
+        fallbackName: String,
+        email: String,
+        emailVerified: Boolean,
+        fallbackDob: String = "2000-01-01"
+    ): NomiChatRepository.UsernameAuthResult {
+        val acc = root.optJSONObject(existingKey)!!
+        val status = acc.optString("accountStatus", "active")
+        val bannedByAdmin = acc.optBoolean("bannedByAdmin", false)
+        val resolvedHandle = acc.optString("username", existingKey).ifBlank { existingKey }
+        val resolvedName = acc.optString("displayName", fallbackName).ifBlank { fallbackName }
+        val photo = if (acc.isNull("photoData")) null else acc.optString("photoData").takeIf { it.isNotBlank() }
+        if (status == "banned" || bannedByAdmin) {
+            return NomiChatRepository.UsernameAuthResult.Banned(
+                userId = acc.optString("userId", existingKey),
+                username = resolvedHandle,
+                displayName = resolvedName,
+                photoData = photo
+            )
+        }
+        val cleanEmail = email.trim()
+        if (cleanEmail.isNotBlank()) acc.put("email", cleanEmail)
+        if (emailVerified && isAdminEmail(cleanEmail)) {
+            acc.put("verified", true)
+        }
+        acc.put("provider", "google")
+        acc.put("online", acc.optBoolean("showOnlineStatus", true))
+        acc.put("updatedAtSec", System.currentTimeMillis() / 1000L)
+        root.put(existingKey, acc)
+        writeRootUnlocked(root)
+        val resolvedEmail = acc.optString("email", cleanEmail).ifBlank { cleanEmail }
+        return NomiChatRepository.UsernameAuthResult.Success(
+            userId = acc.optString("userId", existingKey),
+            username = resolvedHandle,
+            displayName = resolvedName,
+            dob = acc.optString("dob", fallbackDob).ifBlank { fallbackDob },
+            email = resolvedEmail,
+            emailVerified = emailVerified || (acc.optBoolean("verified", false) && isAdminEmail(resolvedEmail)),
+            isNewUser = false
+        )
+    }
+
+    suspend fun findExistingGoogleAccount(
+        uid: String,
+        email: String
+    ): UserProfile? = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val root = readRootUnlocked()
+            val existingKey = findExistingGoogleKeyUnlocked(root, uid, email) ?: return@withLock null
+            val obj = root.optJSONObject(existingKey) ?: return@withLock null
+            jsonToUserProfile(obj)
+        }
+    }
+
+    suspend fun signInExistingGoogleAccount(
+        uid: String,
+        displayName: String,
+        email: String,
+        emailVerified: Boolean
+    ): NomiChatRepository.UsernameAuthResult? = withContext(Dispatchers.IO) {
+        val cleanEmail = email.trim()
+        val cleanName = displayName.trim().ifBlank {
+            cleanEmail.substringBefore('@').ifBlank { "Neon User" }
+        }.take(60)
+        mutex.withLock {
+            val root = readRootUnlocked()
+            val existingKey = findExistingGoogleKeyUnlocked(root, uid, cleanEmail) ?: return@withLock null
+            buildExistingGoogleAuthResultUnlocked(
+                root = root,
+                existingKey = existingKey,
+                fallbackName = cleanName,
+                email = cleanEmail,
+                emailVerified = emailVerified
+            )
+        }
+    }
+
+    suspend fun registerNewGoogleAccount(
         uid: String,
         displayName: String,
         email: String,
@@ -3352,51 +3545,15 @@ class LocalAuthStore(val context: Context) {
 
         mutex.withLock {
             val root = readRootUnlocked()
-            var existingKey: String? = findAccountKeyByUsernameUnlocked(root, cleanUid)
-            if (existingKey == null && cleanEmail.isNotBlank()) {
-                val keys = root.keys()
-                while (keys.hasNext()) {
-                    val k = keys.next()
-                    val obj = root.optJSONObject(k) ?: continue
-                    if (obj.optString("email", "").equals(cleanEmail, ignoreCase = true)) {
-                        existingKey = k
-                        break
-                    }
-                }
-            }
-
+            val existingKey = findExistingGoogleKeyUnlocked(root, cleanUid, cleanEmail)
             if (existingKey != null) {
-                val acc = root.optJSONObject(existingKey)!!
-                val status = acc.optString("accountStatus", "active")
-                val bannedByAdmin = acc.optBoolean("bannedByAdmin", false)
-                val resolvedHandle = acc.optString("username", existingKey).ifBlank { existingKey }
-                val resolvedName = acc.optString("displayName", cleanName).ifBlank { cleanName }
-                val photo = if (acc.isNull("photoData")) null else acc.optString("photoData").takeIf { it.isNotBlank() }
-                if (status == "banned" || bannedByAdmin) {
-                    return@withContext NomiChatRepository.UsernameAuthResult.Banned(
-                        userId = acc.optString("userId", existingKey),
-                        username = resolvedHandle,
-                        displayName = resolvedName,
-                        photoData = photo
-                    )
-                }
-                if (cleanEmail.isNotBlank()) acc.put("email", cleanEmail)
-                if (emailVerified && isAdminEmail(cleanEmail)) {
-                    acc.put("verified", true)
-                }
-                acc.put("provider", "google")
-                acc.put("online", acc.optBoolean("showOnlineStatus", true))
-                acc.put("updatedAtSec", System.currentTimeMillis() / 1000L)
-                root.put(existingKey, acc)
-                writeRootUnlocked(root)
-                val resolvedEmail = acc.optString("email", cleanEmail).ifBlank { cleanEmail }
-                return@withContext NomiChatRepository.UsernameAuthResult.Success(
-                    userId = acc.optString("userId", existingKey),
-                    username = resolvedHandle,
-                    displayName = resolvedName,
-                    dob = acc.optString("dob", cleanDob),
-                    email = resolvedEmail,
-                    emailVerified = emailVerified || (acc.optBoolean("verified", false) && isAdminEmail(resolvedEmail))
+                return@withContext buildExistingGoogleAuthResultUnlocked(
+                    root = root,
+                    existingKey = existingKey,
+                    fallbackName = cleanName,
+                    email = cleanEmail,
+                    emailVerified = emailVerified,
+                    fallbackDob = cleanDob
                 )
             }
 
@@ -3453,9 +3610,33 @@ class LocalAuthStore(val context: Context) {
                 displayName = cleanName,
                 dob = cleanDob,
                 email = cleanEmail,
-                emailVerified = emailVerified
+                emailVerified = emailVerified,
+                isNewUser = true
             )
         }
+    }
+
+    suspend fun upsertGoogleAccount(
+        uid: String,
+        displayName: String,
+        email: String,
+        emailVerified: Boolean,
+        preferredUsername: String = "",
+        preferredDob: String = "2000-01-01"
+    ): NomiChatRepository.UsernameAuthResult {
+        return signInExistingGoogleAccount(
+            uid = uid,
+            displayName = displayName,
+            email = email,
+            emailVerified = emailVerified
+        ) ?: registerNewGoogleAccount(
+            uid = uid,
+            displayName = displayName,
+            email = email,
+            emailVerified = emailVerified,
+            preferredUsername = preferredUsername,
+            preferredDob = preferredDob
+        )
     }
 
     suspend fun findAccountSummary(identifier: String): Triple<String, String, String>? = withContext(Dispatchers.IO) {
@@ -3626,6 +3807,12 @@ class LocalAuthStore(val context: Context) {
             if (!current.has("messages")) current.put("messages", JSONObject())
             if (!current.has("stories")) current.put("stories", JSONArray())
             if (!current.has("deletedIds")) current.put("deletedIds", JSONArray())
+            val remoteViews = accountObj.optJSONArray("profileViews") ?: payload.optJSONArray("profileViews")
+            if (remoteViews != null && remoteViews.length() > 0) {
+                current.put("profileViews", remoteViews)
+            } else if (!current.has("profileViews")) {
+                current.put("profileViews", JSONArray())
+            }
             current.put("updatedAtSec", System.currentTimeMillis() / 1000L)
 
             if (cleanHandle.isNotBlank() && status != "banned" && !bannedByAdmin) {
@@ -5043,9 +5230,10 @@ class LocalAuthStore(val context: Context) {
     }
 
     suspend fun applyRemoteMessageDelete(payload: JSONObject) = withContext(Dispatchers.IO) {
-        val rawContactId = payload.optCleanString("contactId")
-        val targetIds = buildSet {
+        val targetIds = linkedSetOf<String>().apply {
             payload.optCleanString("messageId").takeIf { it.isNotBlank() }?.let { add(it) }
+            payload.optCleanString("senderMessageId").takeIf { it.isNotBlank() }?.let { add(it) }
+            payload.optCleanString("id").takeIf { it.isNotBlank() }?.let { add(it) }
             val batchArr = payload.optJSONArray("messageIds") ?: payload.optJSONArray("ids")
             if (batchArr != null) {
                 for (i in 0 until batchArr.length()) {
@@ -5058,26 +5246,38 @@ class LocalAuthStore(val context: Context) {
         }
         if (targetIds.isEmpty()) return@withContext
 
+        val candidateAccountHints = listOf(
+            payload.optCleanString("userId"),
+            payload.optCleanString("recipientUserId"),
+            payload.optCleanString("recipientUsername"),
+            payload.optCleanString("to"),
+            payload.optCleanString("target"),
+            payload.optCleanString("senderUserId"),
+            payload.optCleanString("senderUsername"),
+            payload.optCleanString("from")
+        ).filter { it.isNotBlank() }.distinct()
+
         mutex.withLock {
             val root = readRootUnlocked()
+            val explicitTargetKeys = candidateAccountHints.mapNotNull {
+                findAccountKeyByUsernameUnlocked(root, it)
+            }.toSet()
             var anyModified = false
             val keys = root.keys()
             while (keys.hasNext()) {
                 val accKey = keys.next()
                 val acc = root.optJSONObject(accKey) ?: continue
                 var accModified = false
-                val resolvedCid = if (rawContactId.isNotBlank()) resolveContactIdUnlocked(acc, rawContactId) else ""
+                val allIdsToRecord = linkedSetOf<String>().apply { addAll(targetIds) }
                 val msgsObj = acc.optJSONObject("messages")
                 if (msgsObj != null) {
                     val mKeys = msgsObj.keys()
                     val modifiedCids = mutableListOf<String>()
                     while (mKeys.hasNext()) {
                         val cId = mKeys.next()
-                        if (rawContactId.isNotBlank() && cId != rawContactId && cId != resolvedCid) continue
                         val mArr = msgsObj.optJSONArray(cId) ?: continue
                         val newArr = JSONArray()
                         var changedInThread = false
-                        val removedIds = mutableListOf<String>()
                         for (i in 0 until mArr.length()) {
                             val m = mArr.optJSONObject(i) ?: continue
                             val mId = m.optString("id")
@@ -5086,8 +5286,8 @@ class LocalAuthStore(val context: Context) {
                                 changedInThread = true
                                 accModified = true
                                 anyModified = true
-                                if (mId.isNotBlank()) removedIds.add(mId)
-                                if (sId.isNotBlank()) removedIds.add(sId)
+                                if (mId.isNotBlank()) allIdsToRecord.add(mId)
+                                if (sId.isNotBlank()) allIdsToRecord.add(sId)
                             } else {
                                 newArr.put(m)
                             }
@@ -5095,16 +5295,25 @@ class LocalAuthStore(val context: Context) {
                         if (changedInThread) {
                             msgsObj.put(cId, newArr)
                             modifiedCids.add(cId)
-                            recordDeletedMessageIdsUnlocked(acc, removedIds + targetIds)
                         }
                     }
                     for (cId in modifiedCids) {
                         refreshContactPreviewFromMessagesUnlocked(acc, cId)
                     }
                 }
-                if (accModified) {
-                    acc.put("messages", msgsObj)
-                    root.put(accKey, acc)
+                if (accModified || explicitTargetKeys.contains(accKey)) {
+                    val prevDelSize = acc.optJSONArray("deletedMessageIds")?.length() ?: 0
+                    recordDeletedMessageIdsUnlocked(acc, allIdsToRecord)
+                    val newDelSize = acc.optJSONArray("deletedMessageIds")?.length() ?: 0
+                    if (newDelSize != prevDelSize) {
+                        anyModified = true
+                    }
+                    if (accModified && msgsObj != null) {
+                        acc.put("messages", msgsObj)
+                    }
+                    if (accModified || newDelSize != prevDelSize) {
+                        root.put(accKey, acc)
+                    }
                 }
             }
             if (anyModified) {
@@ -5296,6 +5505,323 @@ class LocalAuthStore(val context: Context) {
             null
         }
     }
+
+    fun observeProfileViews(userKey: String): Flow<List<ProfileChatViewRecord>> =
+        combine(profileViewsTick, profileTick) { _, _ ->
+            withContext(Dispatchers.IO) {
+                mutex.withLock {
+                    val cleanKey = userKey.trim()
+                    if (cleanKey.isBlank()) return@withLock emptyList()
+                    val root = readRootUnlocked()
+                    val accKey = findAccountKeyByUsernameUnlocked(root, cleanKey) ?: return@withLock emptyList()
+                    val acc = root.optJSONObject(accKey) ?: return@withLock emptyList()
+                    val ownerUid = acc.optString("userId", accKey)
+                    val arr = acc.optJSONArray("profileViews") ?: return@withLock emptyList()
+                    val maxViewers = acc.optLong("maxProfileViewers", 0L).coerceIn(0L, 500L)
+                    val list = mutableListOf<ProfileChatViewRecord>()
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val viewerUid = obj.optCleanString("viewerUid")
+                            .ifBlank { obj.optCleanString("viewerAppUserId") }
+                        val viewerHandle = obj.optCleanString("viewerUsername")
+                        if (viewerUid.isBlank() && viewerHandle.isBlank()) continue
+
+                        val localViewerKey = findAccountKeyByUsernameUnlocked(root, viewerUid)
+                            ?: findAccountKeyByUsernameUnlocked(root, viewerHandle)
+                        val localViewerAcc = localViewerKey?.let { root.optJSONObject(it) }
+                        val resolvedName = localViewerAcc?.optCleanString("displayName")
+                            ?.takeIf { it.isNotBlank() }
+                            ?: obj.optCleanString("viewerName").ifBlank { viewerHandle.ifBlank { "Neon User" } }
+                        val resolvedUsername = localViewerAcc?.optCleanString("username")
+                            ?.takeIf { it.isNotBlank() }
+                            ?: viewerHandle
+                        val resolvedPhoto = localViewerAcc?.optNullableCleanString("photoData")
+                            ?: obj.optNullableCleanString("viewerPhotoData")
+
+                        list.add(
+                            ProfileChatViewRecord(
+                                id = obj.optCleanString("id").ifBlank { viewerUid.ifBlank { resolvedUsername } },
+                                ownerUid = ownerUid,
+                                viewerUid = viewerUid.ifBlank { resolvedUsername },
+                                viewerAppUserId = obj.optCleanString("viewerAppUserId").ifBlank { viewerUid },
+                                viewerName = resolvedName,
+                                viewerUsername = resolvedUsername,
+                                viewerPhotoData = resolvedPhoto,
+                                viewType = obj.optCleanString("viewType", "profile_picture"),
+                                viewedProfilePicture = obj.optBoolean("viewedProfilePicture", true),
+                                openedChat = obj.optBoolean("openedChat", false),
+                                seenByOwner = obj.optBoolean("seenByOwner", false),
+                                viewCount = obj.optLong("viewCount", 1L).coerceAtLeast(1L),
+                                viewedAtMs = obj.optLong("viewedAtMs", 0L)
+                            )
+                        )
+                    }
+                    val sorted = list.sortedByDescending { it.viewedAtMs }
+                    if (maxViewers > 0L) sorted.take(maxViewers.toInt()) else sorted
+                }
+            }
+        }.distinctUntilChanged()
+
+    private fun recordProfileViewUnlocked(
+        root: JSONObject,
+        ownerAccKey: String,
+        viewerUserId: String,
+        viewerName: String,
+        viewerUsername: String,
+        viewerPhotoData: String?,
+        viewType: String,
+        viewedAtMs: Long
+    ): Boolean {
+        val ownerAcc = root.optJSONObject(ownerAccKey) ?: return false
+        val ownerUid = ownerAcc.optString("userId", ownerAccKey)
+        val ownerHandle = NomiChatRepository.normalizeUsername(ownerAcc.optString("username", ""))
+        val normViewerId = NomiChatRepository.normalizeUsername(viewerUserId)
+        val normViewerHandle = NomiChatRepository.normalizeUsername(viewerUsername)
+
+        val isSelf = (viewerUserId.isNotBlank() && (viewerUserId == ownerAccKey || viewerUserId == ownerUid)) ||
+            (ownerHandle.isNotBlank() && (normViewerHandle == ownerHandle || normViewerId == ownerHandle))
+        if (isSelf) return false
+
+        val cleanViewerUid = viewerUserId.trim().ifBlank { normViewerHandle }
+        if (cleanViewerUid.isBlank() && normViewerHandle.isBlank()) return false
+
+        val viewsArr = ownerAcc.optJSONArray("profileViews") ?: JSONArray()
+        var existingObj: JSONObject? = null
+        for (i in 0 until viewsArr.length()) {
+            val item = viewsArr.optJSONObject(i) ?: continue
+            val itemUid = item.optCleanString("viewerUid")
+            val itemAppUid = item.optCleanString("viewerAppUserId")
+            val itemHandle = NomiChatRepository.normalizeUsername(item.optCleanString("viewerUsername"))
+            val matches = (cleanViewerUid.isNotBlank() && (itemUid == cleanViewerUid || itemAppUid == cleanViewerUid)) ||
+                (normViewerHandle.isNotBlank() && (itemHandle == normViewerHandle || itemUid.equals(normViewerHandle, ignoreCase = true)))
+            if (matches) {
+                existingObj = item
+                break
+            }
+        }
+
+        val isProfilePic = viewType == "profile_picture" || viewType == "both"
+        val isChatOpen = viewType == "chat_open" || viewType == "both"
+
+        if (existingObj != null) {
+            val prevMs = existingObj.optLong("viewedAtMs", 0L)
+            val prevType = existingObj.optCleanString("viewType", "profile_picture")
+            val alreadyPic = existingObj.optBoolean("viewedProfilePicture", false) || isProfilePic
+            val alreadyChat = existingObj.optBoolean("openedChat", false) || isChatOpen
+            val mergedType = when {
+                alreadyPic && alreadyChat -> "both"
+                alreadyChat -> "chat_open"
+                else -> "profile_picture"
+            }
+            // Deduplicate identical tap events triggered within 400ms
+            if (kotlin.math.abs(viewedAtMs - prevMs) < 400L && prevType == mergedType) {
+                return false
+            }
+            val prevCount = existingObj.optLong("viewCount", 1L).coerceAtLeast(1L)
+            existingObj.put("viewerUid", cleanViewerUid)
+            if (viewerUserId.isNotBlank()) existingObj.put("viewerAppUserId", viewerUserId.trim())
+            if (viewerName.isNotBlank()) existingObj.put("viewerName", viewerName.trim())
+            if (viewerUsername.isNotBlank()) existingObj.put("viewerUsername", viewerUsername.trim().removePrefix("@"))
+            if (!viewerPhotoData.isNullOrBlank()) existingObj.put("viewerPhotoData", viewerPhotoData)
+            existingObj.put("viewedProfilePicture", alreadyPic)
+            existingObj.put("openedChat", alreadyChat)
+            existingObj.put("viewType", mergedType)
+            existingObj.put("seenByOwner", false)
+            existingObj.put("viewCount", prevCount + 1L)
+            existingObj.put("viewedAtMs", maxOf(prevMs, viewedAtMs))
+        } else {
+            val newRecord = JSONObject().apply {
+                put("id", cleanViewerUid.ifBlank { normViewerHandle })
+                put("ownerUid", ownerUid)
+                put("viewerUid", cleanViewerUid)
+                put("viewerAppUserId", viewerUserId.trim().ifBlank { cleanViewerUid })
+                put("viewerName", viewerName.trim().ifBlank { viewerUsername.ifBlank { "Neon User" } })
+                put("viewerUsername", viewerUsername.trim().removePrefix("@"))
+                put("viewerPhotoData", viewerPhotoData ?: JSONObject.NULL)
+                put("viewedProfilePicture", isProfilePic)
+                put("openedChat", isChatOpen)
+                put("viewType", if (isProfilePic && isChatOpen) "both" else if (isChatOpen) "chat_open" else "profile_picture")
+                put("seenByOwner", false)
+                put("viewCount", 1L)
+                put("viewedAtMs", viewedAtMs)
+            }
+            viewsArr.put(newRecord)
+        }
+
+        ownerAcc.put("profileViews", viewsArr)
+        root.put(ownerAccKey, ownerAcc)
+        return true
+    }
+
+    suspend fun recordProfileViewEvent(
+        ownerCandidates: List<String>,
+        viewerUserId: String,
+        viewerName: String,
+        viewerUsername: String,
+        viewerPhotoData: String?,
+        viewType: String,
+        viewedAtMs: Long = System.currentTimeMillis()
+    ): Boolean = withContext(Dispatchers.IO) {
+        val cleanCandidates = ownerCandidates.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        if (cleanCandidates.isEmpty()) return@withContext false
+        mutex.withLock {
+            val root = readRootUnlocked()
+            val targetOwnerKey = cleanCandidates.firstNotNullOfOrNull {
+                findAccountKeyByUsernameUnlocked(root, it)
+            } ?: return@withLock false
+            val modified = recordProfileViewUnlocked(
+                root = root,
+                ownerAccKey = targetOwnerKey,
+                viewerUserId = viewerUserId,
+                viewerName = viewerName,
+                viewerUsername = viewerUsername,
+                viewerPhotoData = viewerPhotoData,
+                viewType = viewType,
+                viewedAtMs = viewedAtMs
+            )
+            if (modified) {
+                writeRootUnlocked(
+                    root = root,
+                    notifyProfile = false,
+                    notifyContacts = false,
+                    notifyMessages = false,
+                    notifyStories = false,
+                    notifyProfileViews = true
+                )
+            }
+            modified
+        }
+    }
+
+    suspend fun applyRemoteProfileChatView(
+        currentUserId: String,
+        payload: JSONObject
+    ) = withContext(Dispatchers.IO) {
+        val ownerCandidates = listOf(
+            payload.optCleanString("ownerAuthUid"),
+            payload.optCleanString("ownerUid"),
+            payload.optCleanString("ownerUserId"),
+            payload.optCleanString("ownerUsername"),
+            payload.optCleanString("recipientUserId"),
+            payload.optCleanString("recipientUsername"),
+            payload.optCleanString("to"),
+            payload.optCleanString("target"),
+            payload.optCleanString("recipient")
+        ).filter { it.isNotBlank() }.distinct()
+
+        val viewerUserId = payload.optCleanString("viewerUserId")
+            .ifBlank { payload.optCleanString("viewerUid") }
+            .ifBlank { payload.optCleanString("viewerAppUserId") }
+            .ifBlank { payload.optCleanString("senderUserId") }
+            .ifBlank { payload.optCleanString("userId") }
+            .ifBlank { payload.optCleanString("from") }
+        val viewerUsername = payload.optCleanString("viewerUsername")
+            .ifBlank { payload.optCleanString("senderUsername") }
+            .ifBlank { payload.optCleanString("from") }
+            .ifBlank { viewerUserId }
+        val viewerName = payload.optCleanString("viewerName")
+            .ifBlank { payload.optCleanString("senderDisplayName") }
+            .ifBlank { viewerUsername }
+        val viewerPhotoData = payload.optNullableCleanString("viewerPhotoData")
+            ?: payload.optNullableCleanString("senderPhotoData")
+        val viewType = payload.optCleanString("viewType", "profile_picture")
+            .ifBlank { "profile_picture" }
+        val viewedAtMs = payload.optLong("viewedAtMs", System.currentTimeMillis())
+            .takeIf { it > 0L } ?: System.currentTimeMillis()
+
+        if (viewerUserId.isBlank() && viewerUsername.isBlank()) return@withContext
+
+        mutex.withLock {
+            val root = readRootUnlocked()
+            val selfKey = findAccountKeyByUsernameUnlocked(root, currentUserId)
+            val resolvedOwnerKeys = ownerCandidates
+                .mapNotNull { findAccountKeyByUsernameUnlocked(root, it) }
+                .distinct()
+            val targetOwnerKey = when {
+                resolvedOwnerKeys.isNotEmpty() -> resolvedOwnerKeys.firstOrNull { it == selfKey } ?: resolvedOwnerKeys.first()
+                ownerCandidates.any { candidate ->
+                    val norm = NomiChatRepository.normalizeUsername(candidate)
+                    candidate == currentUserId || (norm.isNotBlank() && norm == NomiChatRepository.normalizeUsername(currentUserId))
+                } -> selfKey
+                else -> null
+            } ?: return@withLock
+
+            val modified = recordProfileViewUnlocked(
+                root = root,
+                ownerAccKey = targetOwnerKey,
+                viewerUserId = viewerUserId,
+                viewerName = viewerName,
+                viewerUsername = viewerUsername,
+                viewerPhotoData = viewerPhotoData,
+                viewType = viewType,
+                viewedAtMs = viewedAtMs
+            )
+            if (modified) {
+                writeRootUnlocked(
+                    root = root,
+                    notifyProfile = false,
+                    notifyContacts = false,
+                    notifyMessages = false,
+                    notifyStories = false,
+                    notifyProfileViews = true
+                )
+            }
+        }
+    }
+
+    suspend fun markProfileViewsSeen(
+        ownerKey: String,
+        viewerUids: List<String> = emptyList()
+    ) = withContext(Dispatchers.IO) {
+        if (ownerKey.isBlank()) return@withContext
+        val filterSet = viewerUids.map { it.trim().lowercase() }.filter { it.isNotBlank() }.toSet()
+        mutex.withLock {
+            val root = readRootUnlocked()
+            val resolvedKey = findAccountKeyByUsernameUnlocked(root, ownerKey) ?: return@withLock
+            val acc = root.optJSONObject(resolvedKey) ?: return@withLock
+            val arr = acc.optJSONArray("profileViews") ?: return@withLock
+            var changed = false
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                if (obj.optBoolean("seenByOwner", false)) continue
+                val vUid = obj.optCleanString("viewerUid").lowercase()
+                val vApp = obj.optCleanString("viewerAppUserId").lowercase()
+                val vUser = obj.optCleanString("viewerUsername").lowercase()
+                if (filterSet.isEmpty() || vUid in filterSet || vApp in filterSet || vUser in filterSet) {
+                    obj.put("seenByOwner", true)
+                    changed = true
+                }
+            }
+            if (changed) {
+                acc.put("profileViews", arr)
+                root.put(resolvedKey, acc)
+                writeRootUnlocked(
+                    root = root,
+                    notifyProfile = false,
+                    notifyContacts = false,
+                    notifyMessages = false,
+                    notifyStories = false,
+                    notifyProfileViews = true
+                )
+            }
+        }
+    }
+
+    suspend fun applyRemoteProfileViewsSeen(currentUserId: String, payload: JSONObject) {
+        val ownerKey = payload.optCleanString("ownerAuthUid")
+            .ifBlank { payload.optCleanString("ownerUid") }
+            .ifBlank { payload.optCleanString("ownerUsername") }
+            .ifBlank { currentUserId }
+        val viewerArr = payload.optJSONArray("viewerUids")
+        val ids = buildList {
+            if (viewerArr != null) {
+                for (i in 0 until viewerArr.length()) {
+                    viewerArr.optString(i).trim().takeIf { it.isNotBlank() }?.let { add(it) }
+                }
+            }
+        }
+        markProfileViewsSeen(ownerKey, ids)
+    }
 }
 
 class LocalNomiRepository(private val store: LocalAuthStore) : NomiDataSource {
@@ -5320,6 +5846,32 @@ class LocalNomiRepository(private val store: LocalAuthStore) : NomiDataSource {
 
     override fun observeStoryViews(userId: String, storyId: String): Flow<List<StoryViewRecord>> =
         store.observeStoryViews(userId, storyId)
+
+    override fun observeViewers(authUid: String): Flow<List<ProfileChatViewRecord>> =
+        store.observeProfileViews(authUid)
+
+    override suspend fun recordViewEvent(
+        ownerAuthUid: String,
+        viewerUserId: String,
+        viewerName: String,
+        viewerUsername: String,
+        viewerPhotoData: String?,
+        viewType: String,
+        ownerUsername: String
+    ) {
+        store.recordProfileViewEvent(
+            ownerCandidates = listOf(ownerAuthUid, ownerUsername),
+            viewerUserId = viewerUserId,
+            viewerName = viewerName,
+            viewerUsername = viewerUsername,
+            viewerPhotoData = viewerPhotoData,
+            viewType = viewType
+        )
+    }
+
+    override suspend fun markAllViewsSeen(ownerAuthUid: String, viewerUids: List<String>) {
+        store.markProfileViewsSeen(ownerAuthUid, viewerUids)
+    }
 
     override suspend fun postStory(
         userId: String,

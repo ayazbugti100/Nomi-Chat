@@ -113,5 +113,13 @@
     <string name="profile_change_photo">Change profile photo</string>
     <string name="avatar_menu_change_profile">Change Profile</string>
     <string name="avatar_menu_add_story">Add Story</string>
+    <string name="menu_select_recipients">Select Groups / Contacts</string>
+    <string name="multi_select_title">Select Groups &amp; Contacts</string>
+    <string name="multi_select_subtitle">Messages, voice notes &amp; calls go only to checked recipients</string>
+    <string name="multi_select_empty">No groups or contacts added yet.</string>
+    <string name="multi_select_clear">Clear</string>
+    <string name="multi_select_apply">Apply</string>
+    <string name="multi_select_select_all">Select All</string>
+    <string name="profile_views_pill_label">Views</string>
 </resources>
 

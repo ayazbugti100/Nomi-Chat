@@ -271,7 +271,8 @@ interface NomiDataSource {
         viewerName: String,
         viewerUsername: String,
         viewerPhotoData: String?,
-        viewType: String
+        viewType: String,
+        ownerUsername: String = ""
     ) {}
 
     suspend fun markAllViewsSeen(ownerAuthUid: String, viewerUids: List<String>) {}

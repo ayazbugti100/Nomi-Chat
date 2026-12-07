@@ -259,22 +259,23 @@ fun onGoogleSignInClicked(
                 e
             }
 
-            // Attempt 3: Firebase OAuth browser flow fallback when Play Services Credential Manager drops/unavailable
+            // Attempt 3: Firebase OAuth browser/account-picker flow fallback when Credential Manager throws NoCredentialException or Play Services aborts
             if (activity != null) {
                 try {
                     val firebaseAuth = FirebaseAuth.getInstance()
-                    val pendingTask = firebaseAuth.pendingAuthResult
-                    val authResult = if (pendingTask != null) {
-                        pendingTask.await()
-                    } else {
+                    val pendingUser = runCatching {
+                        firebaseAuth.pendingAuthResult?.await()?.user
+                    }.getOrNull()
+                    val fbUser = pendingUser ?: run {
                         val provider = OAuthProvider.newBuilder("google.com")
                             .setScopes(listOf("email", "profile"))
+                            .addCustomParameter("prompt", "select_account")
                             .build()
                         firebaseAuth
                             .startActivityForSignInWithProvider(activity, provider)
                             .await()
+                            .user
                     }
-                    val fbUser = authResult.user
                     if (fbUser != null) {
                         val email = fbUser.email.orEmpty().trim()
                         val displayName = fbUser.displayName.orEmpty().trim()
@@ -299,19 +300,23 @@ fun onGoogleSignInClicked(
                     val className = e::class.java.simpleName
                     if (className.contains("Canceled", ignoreCase = true) ||
                         msg.contains("canceled by user", ignoreCase = true) ||
-                        msg.contains("flow was canceled", ignoreCase = true)
+                        msg.contains("cancelled by user", ignoreCase = true) ||
+                        msg.contains("flow was canceled", ignoreCase = true) ||
+                        msg.contains("web context was canceled", ignoreCase = true)
                     ) {
                         finishCancelled()
                         return@launch
                     }
                     Log.e(TAG, "Firebase OAuth fallback failed", e)
-                    val friendly = when {
-                        secondFailure is NoCredentialException || firstFailure is NoCredentialException ->
-                            "No Google account is signed in on this device. Add a Google account in Settings or check your internet connection."
-                        else -> e.localizedMessage
-                            ?: secondFailure?.localizedMessage
-                            ?: firstFailure?.localizedMessage
-                            ?: "Google Sign-In failed. Check your internet connection and try again."
+                    val isNetworkIssue = className.contains("Network", ignoreCase = true) ||
+                        msg.contains("network error", ignoreCase = true) ||
+                        msg.contains("unable to resolve host", ignoreCase = true)
+                    val friendly = if (isNetworkIssue) {
+                        "Unable to reach Google Sign-In servers. Check your internet connection and try again."
+                    } else {
+                        e.localizedMessage
+                            ?.takeIf { it.isNotBlank() && !it.contains("NoCredential", ignoreCase = true) }
+                            ?: "Unable to complete Google Sign-In. Please try again."
                     }
                     finishError(friendly)
                     return@launch
@@ -319,25 +324,32 @@ fun onGoogleSignInClicked(
             }
 
             val finalErr = secondFailure ?: firstFailure
-            val friendlyMsg = when (finalErr) {
-                is NoCredentialException -> "No Google account found on this device. Add a Google account in device Settings or use Username Login."
-                is GetCredentialCancellationException -> "Google Sign-In did not complete on this device. Please try again or use Username Login."
-                is GetCredentialException -> finalErr.localizedMessage ?: "Google Sign-In failed. Please try again."
-                else -> finalErr?.localizedMessage ?: "Google Sign-In failed. Please try again."
+            when (finalErr) {
+                is NoCredentialException,
+                is GetCredentialCancellationException -> finishCancelled()
+                is GetCredentialException -> finishError(
+                    finalErr.localizedMessage
+                        ?.takeIf { it.isNotBlank() }
+                        ?: "Unable to complete Google Sign-In. Please try again."
+                )
+                else -> finishError(
+                    finalErr?.localizedMessage
+                        ?.takeIf { it.isNotBlank() }
+                        ?: "Unable to complete Google Sign-In. Please try again."
+                )
             }
-            finishError(friendlyMsg)
         } catch (e: CancellationException) {
             if (!coroutineContext.isActive) {
-                finishError("Google Sign-In was interrupted. Please try again.")
+                finishCancelled()
                 throw e
             }
             finishCancelled()
         } catch (t: Throwable) {
             Log.e(TAG, "Unexpected error during Google Sign-In", t)
-            finishError(t.localizedMessage ?: "Google Sign-In failed. Please try again.")
+            finishError(t.localizedMessage ?: "Unable to complete Google Sign-In. Please try again.")
         } finally {
             if (!dispatched.get()) {
-                finishError("Google Sign-In did not complete. Please try again.")
+                finishCancelled()
             }
         }
     }

@@ -36,9 +36,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -82,8 +84,51 @@ class NomiChatRepository(
 
     override val currentAuthUid: String? get() = viewTrackerRepo.currentAuthUid
 
-    override fun observeViewers(authUid: String): Flow<List<ProfileChatViewRecord>> =
-        viewTrackerRepo.observeViewers(authUid)
+    override fun observeViewers(authUid: String): Flow<List<ProfileChatViewRecord>> {
+        val localKey = authUid.trim().ifBlank { activeUserIdOrNull().orEmpty() }
+        val remoteAuthUid = viewTrackerRepo.currentAuthUid.orEmpty()
+        return combine(
+            store.observeProfileViews(localKey),
+            viewTrackerRepo.observeViewers(remoteAuthUid).onStart { emit(emptyList()) }
+        ) { localList, remoteList ->
+            if (remoteList.isEmpty()) return@combine localList
+            if (localList.isEmpty()) return@combine remoteList
+            val merged = linkedMapOf<String, ProfileChatViewRecord>()
+            fun keyFor(rec: ProfileChatViewRecord): String =
+                rec.viewerUsername.trim().removePrefix("@").lowercase()
+                    .ifBlank { rec.viewerUid.trim().lowercase() }
+                    .ifBlank { rec.id }
+            (localList + remoteList).forEach { rec ->
+                val k = keyFor(rec)
+                val existing = merged[k]
+                if (existing == null) {
+                    merged[k] = rec
+                } else {
+                    val pic = existing.viewedProfilePicture || rec.viewedProfilePicture
+                    val chat = existing.openedChat || rec.openedChat
+                    val type = when {
+                        pic && chat -> "both"
+                        chat -> "chat_open"
+                        else -> "profile_picture"
+                    }
+                    val newer = if (rec.viewedAtMs >= existing.viewedAtMs) rec else existing
+                    merged[k] = newer.copy(
+                        viewerPhotoData = newer.viewerPhotoData ?: existing.viewerPhotoData ?: rec.viewerPhotoData,
+                        viewedProfilePicture = pic,
+                        openedChat = chat,
+                        viewType = type,
+                        viewCount = maxOf(existing.viewCount, rec.viewCount),
+                        seenByOwner = if (rec.viewedAtMs == existing.viewedAtMs) {
+                            existing.seenByOwner || rec.seenByOwner
+                        } else {
+                            newer.seenByOwner
+                        }
+                    )
+                }
+            }
+            merged.values.sortedByDescending { it.viewedAtMs }
+        }
+    }
 
     override suspend fun recordViewEvent(
         ownerAuthUid: String,
@@ -91,32 +136,82 @@ class NomiChatRepository(
         viewerName: String,
         viewerUsername: String,
         viewerPhotoData: String?,
-        viewType: String
+        viewType: String,
+        ownerUsername: String
     ) {
-        viewTrackerRepo.recordViewEvent(ownerAuthUid, viewerUserId, viewerName, viewerUsername, viewerPhotoData, viewType)
-        if (ownerAuthUid.isNotBlank()) {
+        val viewerSnap = store.getAccountSnapshot(viewerUserId)
+        val resolvedViewerName = viewerName.trim().ifBlank { viewerSnap?.displayName.orEmpty() }
+        val resolvedViewerHandle = normalizeUsername(
+            viewerUsername.ifBlank { viewerSnap?.username ?: resolveHandle(viewerUserId) }
+        )
+        val resolvedViewerPhoto = viewerPhotoData ?: viewerSnap?.photoData
+        val cleanOwnerHandle = normalizeUsername(ownerUsername)
+        val cleanOwnerUid = ownerAuthUid.trim()
+
+        store.recordProfileViewEvent(
+            ownerCandidates = listOf(cleanOwnerUid, cleanOwnerHandle),
+            viewerUserId = viewerUserId,
+            viewerName = resolvedViewerName,
+            viewerUsername = resolvedViewerHandle,
+            viewerPhotoData = resolvedViewerPhoto,
+            viewType = viewType
+        )
+
+        if (cleanOwnerUid.isNotBlank() && viewTrackerRepo.currentAuthUid != null) {
+            viewTrackerRepo.recordViewEvent(
+                ownerAuthUid = cleanOwnerUid,
+                viewerUserId = viewerUserId,
+                viewerName = resolvedViewerName,
+                viewerUsername = resolvedViewerHandle,
+                viewerPhotoData = resolvedViewerPhoto,
+                viewType = viewType
+            )
+        }
+
+        val primaryTarget = cleanOwnerUid.ifBlank { cleanOwnerHandle }
+        if (primaryTarget.isNotBlank()) {
             wsManager.sendOrQueue(
                 eventType = WsEventType.PROFILE_CHAT_VIEW,
                 userId = viewerUserId,
                 payload = JSONObject().apply {
-                    put("ownerAuthUid", ownerAuthUid)
+                    put("ownerAuthUid", cleanOwnerUid)
+                    put("ownerUid", cleanOwnerUid)
+                    if (cleanOwnerHandle.isNotBlank()) put("ownerUsername", cleanOwnerHandle)
+                    put("recipientUserId", cleanOwnerUid)
+                    if (cleanOwnerHandle.isNotBlank()) put("recipientUsername", cleanOwnerHandle)
+                    put("to", primaryTarget)
+                    put("target", cleanOwnerHandle.ifBlank { primaryTarget })
+                    put("recipient", cleanOwnerHandle.ifBlank { primaryTarget })
+                    put("senderUserId", viewerUserId)
+                    put("senderUsername", resolvedViewerHandle)
+                    put("viewerUid", viewerUserId)
                     put("viewerUserId", viewerUserId)
-                    put("viewerName", viewerName)
-                    put("viewerUsername", viewerUsername)
+                    put("viewerAppUserId", viewerUserId)
+                    put("viewerName", resolvedViewerName)
+                    put("viewerUsername", resolvedViewerHandle)
+                    if (resolvedViewerPhoto != null) put("viewerPhotoData", resolvedViewerPhoto) else put("viewerPhotoData", JSONObject.NULL)
                     put("viewType", viewType)
+                    put("viewedAtMs", System.currentTimeMillis())
                 }
             )
         }
     }
 
     override suspend fun markAllViewsSeen(ownerAuthUid: String, viewerUids: List<String>) {
-        viewTrackerRepo.markAllViewsSeen(ownerAuthUid, viewerUids)
-        if (ownerAuthUid.isNotBlank() && viewerUids.isNotEmpty()) {
+        val cleanOwner = ownerAuthUid.trim().ifBlank { activeUserIdOrNull().orEmpty() }
+        if (cleanOwner.isBlank()) return
+        store.markProfileViewsSeen(cleanOwner, viewerUids)
+        val fbUid = viewTrackerRepo.currentAuthUid
+        if (!fbUid.isNullOrBlank() && viewerUids.isNotEmpty()) {
+            viewTrackerRepo.markAllViewsSeen(fbUid, viewerUids)
+        }
+        if (viewerUids.isNotEmpty()) {
             wsManager.sendOrQueue(
                 eventType = WsEventType.PROFILE_CHAT_VIEW_SEEN,
-                userId = ownerAuthUid,
+                userId = cleanOwner,
                 payload = JSONObject().apply {
-                    put("ownerAuthUid", ownerAuthUid)
+                    put("ownerAuthUid", cleanOwner)
+                    put("ownerUid", cleanOwner)
                     put("viewerUids", JSONArray(viewerUids))
                 }
             )
@@ -863,8 +958,11 @@ class NomiChatRepository(
                         "chat_${listOf(userId, peerTarget).filter { it.isNotBlank() }.sorted().joinToString("_")}"
                     )
                     val canonicalContactId = sentMsg.contactId.ifBlank { contactId }
+                    val threadSnap = store.getThreadSnapshot(userId, canonicalContactId)
                     put("senderContactId", canonicalContactId)
                     put("contactId", canonicalContactId)
+                    put("threadType", threadSnap?.threadType ?: "chat")
+                    put("threadName", threadSnap?.name.orEmpty())
                     put("senderMessageId", sentMsg.id)
                     put("messageId", sentMsg.id)
                     put("text", sentMsg.text)
@@ -935,9 +1033,20 @@ class NomiChatRepository(
         messageId: String
     ): Result<Unit> {
         val thread = store.getThreadSnapshot(userId, contactId)
+        val msgSnapshot = store.getMessageSnapshot(userId, contactId, messageId)
+        val senderProfile = store.getAccountSnapshot(userId)
+        val senderHandle = senderProfile?.username?.takeIf { it.isNotBlank() } ?: resolveHandle(userId)
         val res = store.deleteMessage(userId, contactId, messageId)
         if (res.isSuccess) {
             val peerTarget = thread?.peerUid.orEmpty().ifBlank { thread?.username.orEmpty() }
+            val senderMessageId = msgSnapshot?.senderMessageId.orEmpty().trim()
+            val senderContactId = msgSnapshot?.senderContactId.orEmpty().trim()
+            val idsArray = JSONArray().apply {
+                put(messageId)
+                if (senderMessageId.isNotBlank() && senderMessageId != messageId) {
+                    put(senderMessageId)
+                }
+            }
             wsManager.sendOrQueue(
                 eventType = WsEventType.MESSAGE_DELETE,
                 userId = userId,
@@ -945,6 +1054,15 @@ class NomiChatRepository(
                     put("userId", userId)
                     put("contactId", contactId)
                     put("messageId", messageId)
+                    put("id", messageId)
+                    if (senderMessageId.isNotBlank()) put("senderMessageId", senderMessageId)
+                    if (senderContactId.isNotBlank()) put("senderContactId", senderContactId)
+                    put("messageIds", idsArray)
+                    put("ids", idsArray)
+                    put("senderUserId", userId)
+                    put("senderUsername", senderHandle)
+                    put("from", senderHandle)
+                    put("permanent", true)
                     if (peerTarget.isNotBlank()) {
                         put("to", peerTarget)
                         put("target", peerTarget)
@@ -952,7 +1070,7 @@ class NomiChatRepository(
                         put("recipientUsername", thread?.username.orEmpty())
                     }
                 },
-                dedupeKey = "del_msg_$messageId"
+                dedupeKey = "del_msg_${userId}_$messageId"
             )
         }
         return res
@@ -1087,6 +1205,12 @@ class NomiChatRepository(
                     }
                     WsEventType.CONTACT_ADD -> {
                         store.applyRemoteContactAdd(userId, envelope.payload)
+                    }
+                    WsEventType.PROFILE_CHAT_VIEW -> {
+                        store.applyRemoteProfileChatView(userId, envelope.payload)
+                    }
+                    WsEventType.PROFILE_CHAT_VIEW_SEEN -> {
+                        store.applyRemoteProfileViewsSeen(userId, envelope.payload)
                     }
                     WsEventType.MODERATION_ALERT -> {
                         val p = envelope.payload
@@ -1521,7 +1645,8 @@ class NomiChatRepository(
             val displayName: String,
             val dob: String,
             val email: String = "",
-            val emailVerified: Boolean = false
+            val emailVerified: Boolean = false,
+            val isNewUser: Boolean = false
         ) : UsernameAuthResult
 
         data class Banned(
@@ -1989,45 +2114,144 @@ class NomiChatRepository(
             preferredUsername: String = "",
             preferredDob: String = "2000-01-01"
         ): UsernameAuthResult {
-            val outcome = store.upsertGoogleAccount(
+            // Step 1: Check whether this Google account already exists locally or on the remote backend
+            val existingLocalOutcome = store.signInExistingGoogleAccount(
                 uid = uid,
                 displayName = displayName,
                 email = email,
-                emailVerified = emailVerified,
-                preferredUsername = preferredUsername,
-                preferredDob = preferredDob
+                emailVerified = emailVerified
             )
-            if (outcome is UsernameAuthResult.Success) {
-                val googlePayload = JSONObject().apply {
-                    put("userId", outcome.userId)
-                    put("username", outcome.username)
-                    put("displayName", outcome.displayName)
+            if (existingLocalOutcome is UsernameAuthResult.Banned) {
+                return existingLocalOutcome
+            }
+
+            var isNewUserFlow = existingLocalOutcome == null
+            var baseOutcome: UsernameAuthResult? = existingLocalOutcome
+            var activeLookupKey: String? = (existingLocalOutcome as? UsernameAuthResult.Success)?.userId
+
+            // If not found locally, check remote WebSocket backend before creating a new user profile
+            if (existingLocalOutcome == null && wsManager?.hasRemoteEndpoint() == true) {
+                val lookupPayload = JSONObject().apply {
+                    put("userId", uid)
+                    put("displayName", displayName)
                     put("email", email)
                     put("emailVerified", emailVerified)
-                    put("dob", outcome.dob)
+                    put("dob", preferredDob.ifBlank { "2000-01-01" })
                     put("provider", "google")
+                    put("mode", "lookup_or_signin")
                 }
-                var activeLookupKey = outcome.userId
-                if (wsManager?.hasRemoteEndpoint() == true) {
+                val rpcResp = runCatching {
+                    wsManager.sendAuthRpc(
+                        eventType = WsEventType.AUTH_GOOGLE,
+                        userId = uid,
+                        payload = lookupPayload,
+                        timeoutMs = 2500L
+                    )
+                }.getOrNull()
+                if (rpcResp != null) {
+                    val respPayload = rpcResp.payload
+                    val isBanned = respPayload.optBoolean("banned", false) ||
+                        respPayload.optString("accountStatus", "") == "banned"
+                    if (isBanned) {
+                        store.restoreAccountFromRemoteSnapshot(respPayload)
+                        val snap = store.getAccountSnapshot(uid)
+                        return UsernameAuthResult.Banned(
+                            userId = snap?.userId?.ifBlank { uid } ?: uid,
+                            username = snap?.username ?: uid,
+                            displayName = snap?.displayName ?: displayName,
+                            photoData = snap?.photoData,
+                            message = respPayload.optString("message", "Your ID is banned").ifBlank { "Your ID is banned" }
+                        )
+                    }
+                    val ok = respPayload.optBoolean("ok", false)
+                    val remoteHasAccount = respPayload.has("account") ||
+                        respPayload.optString("username", "").isNotBlank()
+                    val remoteMarkedNew = respPayload.optBoolean("isNewUser", false)
+                    if (ok && remoteHasAccount && !remoteMarkedNew) {
+                        when (val restored = store.restoreAccountFromRemoteSnapshot(respPayload)) {
+                            is LocalAuthOutcome.Success -> {
+                                val snap = store.getAccountSnapshot(restored.username)
+                                val rUid = snap?.userId?.ifBlank { uid } ?: uid
+                                val rName = snap?.displayName?.ifBlank { displayName } ?: displayName
+                                val rDob = snap?.dob?.ifBlank { "2000-01-01" } ?: "2000-01-01"
+                                val rEmail = snap?.email?.ifBlank { email } ?: email
+                                activeLookupKey = restored.username
+                                isNewUserFlow = false
+                                baseOutcome = UsernameAuthResult.Success(
+                                    userId = rUid,
+                                    username = restored.username,
+                                    displayName = rName,
+                                    dob = rDob,
+                                    email = rEmail,
+                                    emailVerified = emailVerified || (snap?.verified == true && isAdminEmail(rEmail)),
+                                    isNewUser = false
+                                )
+                            }
+                            is LocalAuthOutcome.Banned -> {
+                                val snap = store.getAccountSnapshot(uid)
+                                return UsernameAuthResult.Banned(
+                                    userId = snap?.userId?.ifBlank { uid } ?: uid,
+                                    username = snap?.username ?: uid,
+                                    displayName = snap?.displayName ?: displayName,
+                                    photoData = snap?.photoData,
+                                    message = restored.message
+                                )
+                            }
+                            is LocalAuthOutcome.Error -> Unit
+                        }
+                    }
+                }
+            }
+
+            // Step 2: Run dedicated existing Sign-In flow OR separate New-User Registration flow
+            val resolvedOutcome = if (baseOutcome is UsernameAuthResult.Success) {
+                isNewUserFlow = false
+                baseOutcome
+            } else {
+                isNewUserFlow = true
+                store.registerNewGoogleAccount(
+                    uid = uid,
+                    displayName = displayName,
+                    email = email,
+                    emailVerified = emailVerified,
+                    preferredUsername = preferredUsername,
+                    preferredDob = preferredDob
+                )
+            }
+
+            if (resolvedOutcome is UsernameAuthResult.Success) {
+                val effectiveLookup = activeLookupKey ?: resolvedOutcome.userId
+                val googlePayload = JSONObject().apply {
+                    put("userId", resolvedOutcome.userId)
+                    put("username", resolvedOutcome.username)
+                    put("displayName", resolvedOutcome.displayName)
+                    put("email", email)
+                    put("emailVerified", emailVerified)
+                    put("dob", resolvedOutcome.dob)
+                    put("provider", "google")
+                    put("flow", if (isNewUserFlow) "signup" else "signin")
+                    put("isNewUser", isNewUserFlow)
+                }
+
+                // When signing in an existing local account against a remote backend, reconcile any newer remote snapshot
+                if (!isNewUserFlow && wsManager?.hasRemoteEndpoint() == true) {
                     val rpcResp = runCatching {
                         wsManager.sendAuthRpc(
                             eventType = WsEventType.AUTH_GOOGLE,
-                            userId = outcome.userId,
+                            userId = resolvedOutcome.userId,
                             payload = googlePayload,
                             timeoutMs = 2500L
                         )
                     }.getOrNull()
                     if (rpcResp != null && rpcResp.payload.optBoolean("ok", false)) {
                         when (val restored = store.restoreAccountFromRemoteSnapshot(rpcResp.payload)) {
-                            is LocalAuthOutcome.Success -> {
-                                activeLookupKey = restored.username
-                            }
+                            is LocalAuthOutcome.Success -> activeLookupKey = restored.username
                             is LocalAuthOutcome.Banned -> {
-                                val snap = store.getAccountSnapshot(outcome.userId)
+                                val snap = store.getAccountSnapshot(effectiveLookup)
                                 return UsernameAuthResult.Banned(
-                                    userId = snap?.userId?.ifBlank { outcome.userId } ?: outcome.userId,
-                                    username = snap?.username ?: outcome.username,
-                                    displayName = snap?.displayName ?: outcome.displayName,
+                                    userId = snap?.userId?.ifBlank { resolvedOutcome.userId } ?: resolvedOutcome.userId,
+                                    username = snap?.username ?: resolvedOutcome.username,
+                                    displayName = snap?.displayName ?: resolvedOutcome.displayName,
                                     photoData = snap?.photoData,
                                     message = restored.message
                                 )
@@ -2037,16 +2261,33 @@ class NomiChatRepository(
                     }
                 }
 
-                val snap = store.getAccountSnapshot(activeLookupKey)
-                val fullSnapshot = store.exportAccountSnapshot(activeLookupKey)
-                val resolvedUserId = snap?.userId?.ifBlank { outcome.userId } ?: outcome.userId
-                val resolvedHandle = snap?.username?.ifBlank { outcome.username } ?: outcome.username
-                val resolvedName = snap?.displayName?.ifBlank { outcome.displayName } ?: outcome.displayName
-                val resolvedDob = snap?.dob?.ifBlank { outcome.dob } ?: outcome.dob
+                val snap = store.getAccountSnapshot(activeLookupKey ?: resolvedOutcome.userId)
+                val fullSnapshot = store.exportAccountSnapshot(activeLookupKey ?: resolvedOutcome.userId)
+                val resolvedUserId = snap?.userId?.ifBlank { resolvedOutcome.userId } ?: resolvedOutcome.userId
+                val resolvedHandle = snap?.username?.ifBlank { resolvedOutcome.username } ?: resolvedOutcome.username
+                val resolvedName = snap?.displayName?.ifBlank { resolvedOutcome.displayName } ?: resolvedOutcome.displayName
+                val resolvedDob = snap?.dob?.ifBlank { resolvedOutcome.dob } ?: resolvedOutcome.dob
                 val resolvedEmail = snap?.email?.ifBlank { email } ?: email
                 val resolvedVerified = (snap?.verified == true) || (emailVerified && isAdminEmail(resolvedEmail))
 
                 wsManager?.attachSession(resolvedUserId, resolvedHandle, forceReconnect = true)
+                if (isNewUserFlow) {
+                    wsManager?.sendOrQueue(
+                        eventType = WsEventType.AUTH_REGISTER,
+                        userId = resolvedUserId,
+                        payload = JSONObject().apply {
+                            put("userId", resolvedUserId)
+                            put("username", resolvedHandle)
+                            put("displayName", resolvedName)
+                            put("dob", resolvedDob)
+                            put("email", resolvedEmail)
+                            put("provider", "google")
+                            put("isNewUser", true)
+                            if (fullSnapshot != null) put("account", fullSnapshot)
+                        },
+                        dedupeKey = "auth_reg_$resolvedUserId"
+                    )
+                }
                 wsManager?.sendOrQueue(
                     eventType = WsEventType.AUTH_GOOGLE,
                     userId = resolvedUserId,
@@ -2056,7 +2297,7 @@ class NomiChatRepository(
                         put("displayName", resolvedName)
                         if (fullSnapshot != null) put("account", fullSnapshot)
                     },
-                    dedupeKey = "auth_google_$resolvedUserId"
+                    dedupeKey = "auth_google_${resolvedUserId}_${if (isNewUserFlow) "signup" else "signin"}"
                 )
                 if (fullSnapshot != null) {
                     wsManager?.sendOrQueue(
@@ -2089,16 +2330,17 @@ class NomiChatRepository(
                     dedupeKey = "profile_$resolvedUserId"
                 )
                 wsManager?.requestBackendSync(resolvedUserId)
-                return outcome.copy(
+                return resolvedOutcome.copy(
                     userId = resolvedUserId,
                     username = resolvedHandle,
                     displayName = resolvedName,
                     dob = resolvedDob,
                     email = resolvedEmail,
-                    emailVerified = emailVerified || resolvedVerified
+                    emailVerified = emailVerified || resolvedVerified,
+                    isNewUser = isNewUserFlow
                 )
             }
-            return outcome
+            return resolvedOutcome
         }
 
         suspend fun validateUsernameSession(

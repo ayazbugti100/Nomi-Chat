@@ -67,6 +67,7 @@ class WebRtcCallCoordinator(
     private var pendingOfferSdp: String = ""
     private var pendingOfferType: String = "offer"
     private val preAcceptIceBuffer = mutableListOf<IceCandidatePayload>()
+    private var activeFanOutTargets: List<ChatThread> = emptyList()
     private var ringTimeoutJob: Job? = null
     private var statusClearJob: Job? = null
 
@@ -90,40 +91,73 @@ class WebRtcCallCoordinator(
     }
 
     fun startOutgoingCall(contact: ChatThread, mediaType: CallMediaType) {
-        if (_callState.value.isActive) return
-        if (contact.isBanned || contact.blocked) return
+        startOutgoingBroadcastCall(listOf(contact), mediaType)
+    }
 
+    fun startOutgoingBroadcastCall(targets: List<ChatThread>, mediaType: CallMediaType) {
+        if (_callState.value.isActive) return
+        val validTargets = targets
+            .filter { !it.isBanned && !it.blocked }
+            .distinctBy { it.id }
+        if (validTargets.isEmpty()) return
+
+        val primary = validTargets.first()
         val callId = "call_${UUID.randomUUID().toString().take(12)}"
         val isVideo = mediaType == CallMediaType.VIDEO
         pendingOfferSdp = ""
         pendingOfferType = "offer"
         preAcceptIceBuffer.clear()
+        activeFanOutTargets = validTargets
         ringTimeoutJob?.cancel()
+
+        val displayPeerName = if (validTargets.size > 1) {
+            "${primary.name} (+${validTargets.size - 1})"
+        } else {
+            primary.name
+        }
 
         _callState.value = CallSessionState(
             callId = callId,
             phase = CallPhase.OUTGOING_RINGING,
             mediaType = mediaType,
             direction = CallDirection.OUTGOING,
-            peerContactId = contact.id,
-            peerUid = contact.peerUid,
-            peerUsername = contact.username,
-            peerName = contact.name,
-            peerPhotoData = contact.photoData,
+            peerContactId = primary.id,
+            peerUid = primary.peerUid,
+            peerUsername = primary.username,
+            peerName = displayPeerName,
+            peerPhotoData = primary.photoData,
             isMicMuted = false,
             isSpeakerOn = isVideo,
             isLocalVideoEnabled = isVideo,
             isRemoteVideoEnabled = false,
             isFrontCamera = true,
-            statusNote = if (isVideo) "Starting encrypted video…" else "Ringing…"
+            statusNote = if (validTargets.size > 1) {
+                "Calling ${validTargets.size} selected recipients…"
+            } else if (isVideo) {
+                "Starting encrypted video…"
+            } else {
+                "Ringing…"
+            }
         )
 
-        val engine = getOrCreateMediaEngine()
-        scope.launch {
-            val prep = engine.prepareSession(
-                isVideo = isVideo,
-                callbacks = createEngineCallbacks(callId)
+        val engine = try {
+            getOrCreateMediaEngine()
+        } catch (t: Throwable) {
+            finishCallLocally(
+                reason = t.localizedMessage ?: "Unable to initialize call audio/video",
+                logToHistory = false
             )
+            return
+        }
+        scope.launch {
+            val prep = try {
+                engine.prepareSession(
+                    isVideo = isVideo,
+                    callbacks = createEngineCallbacks(callId)
+                )
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
             if (prep.isFailure) {
                 finishCallLocally(
                     reason = prep.exceptionOrNull()?.localizedMessage ?: "Unable to start call audio/video",
@@ -131,7 +165,11 @@ class WebRtcCallCoordinator(
                 )
                 return@launch
             }
-            val offerSdp = engine.createOfferSdp().getOrElse { err ->
+            val offerSdp = try {
+                engine.createOfferSdp()
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }.getOrElse { err ->
                 finishCallLocally(
                     reason = err.localizedMessage ?: "Failed to create WebRTC offer",
                     logToHistory = false
@@ -140,16 +178,28 @@ class WebRtcCallCoordinator(
             }
             if (_callState.value.callId != callId || !_callState.value.isActive) return@launch
 
-            val payload = buildBasePayload(
-                callId = callId,
-                mediaType = mediaType,
-                peerUid = contact.peerUid,
-                peerUsername = contact.username
-            ).apply {
-                put("sdp", offerSdp)
-                put("sdpType", "offer")
+            for (target in validTargets) {
+                val targetPeerUid = target.peerUid.ifBlank {
+                    if (target.threadType == "group") target.id else ""
+                }
+                val payload = buildBasePayload(
+                    callId = callId,
+                    mediaType = mediaType,
+                    peerUid = targetPeerUid,
+                    peerUsername = target.username
+                ).apply {
+                    put("sdp", offerSdp)
+                    put("sdpType", "offer")
+                    put("contactId", target.id)
+                    put("threadType", target.threadType)
+                    put("threadName", target.name)
+                    if (validTargets.size > 1) {
+                        put("isBroadcastCall", true)
+                        put("broadcastCount", validTargets.size)
+                    }
+                }
+                signalSender.sendSignal(WsEventType.CALL_INVITE, currentUserId, payload)
             }
-            signalSender.sendSignal(WsEventType.CALL_INVITE, currentUserId, payload)
             startOutgoingRingTimeout(callId)
         }
     }
@@ -470,6 +520,7 @@ class WebRtcCallCoordinator(
         statusClearJob?.cancel()
         pendingOfferSdp = ""
         preAcceptIceBuffer.clear()
+        activeFanOutTargets = emptyList()
         runCatching { mediaEngine?.closeSession() }
         mediaEngine = null
         _callState.value = CallSessionState()
@@ -567,6 +618,8 @@ class WebRtcCallCoordinator(
 
     private fun finishCallLocally(reason: String, logToHistory: Boolean) {
         val finished = _callState.value
+        val fanOutTargetsSnapshot = activeFanOutTargets
+        activeFanOutTargets = emptyList()
         ringTimeoutJob?.cancel()
         pendingOfferSdp = ""
         preAcceptIceBuffer.clear()
@@ -578,16 +631,23 @@ class WebRtcCallCoordinator(
         }
         val shouldLog = logToHistory &&
             finished.direction == CallDirection.OUTGOING &&
-            finished.peerContactId.isNotBlank()
+            (fanOutTargetsSnapshot.isNotEmpty() || finished.peerContactId.isNotBlank())
         if (shouldLog) {
             val summary = formatCallHistoryLabel(finished.mediaType, durationSec, reason)
-            onCallSummaryLogged(
-                finished.peerContactId,
-                finished.mediaType,
-                durationSec,
-                finished.direction,
-                summary
-            )
+            val targetIds = if (fanOutTargetsSnapshot.isNotEmpty()) {
+                fanOutTargetsSnapshot.map { it.id }.filter { it.isNotBlank() }.distinct()
+            } else {
+                listOf(finished.peerContactId)
+            }
+            for (targetContactId in targetIds) {
+                onCallSummaryLogged(
+                    targetContactId,
+                    finished.mediaType,
+                    durationSec,
+                    finished.direction,
+                    summary
+                )
+            }
         }
 
         runCatching { mediaEngine?.closeSession() }
@@ -623,15 +683,35 @@ class WebRtcCallCoordinator(
         reason: String
     ) {
         if (state.callId.isBlank()) return
-        val payload = buildBasePayload(
-            callId = state.callId,
-            mediaType = state.mediaType,
-            peerUid = state.peerUid,
-            peerUsername = state.peerUsername
-        ).apply {
-            put("reason", reason)
+        val targets = activeFanOutTargets
+        if (targets.size > 1) {
+            for (target in targets) {
+                val targetPeerUid = target.peerUid.ifBlank {
+                    if (target.threadType == "group") target.id else ""
+                }
+                val payload = buildBasePayload(
+                    callId = state.callId,
+                    mediaType = state.mediaType,
+                    peerUid = targetPeerUid,
+                    peerUsername = target.username
+                ).apply {
+                    put("reason", reason)
+                    put("contactId", target.id)
+                    put("threadType", target.threadType)
+                }
+                signalSender.sendSignal(eventType, currentUserId, payload)
+            }
+        } else {
+            val payload = buildBasePayload(
+                callId = state.callId,
+                mediaType = state.mediaType,
+                peerUid = state.peerUid,
+                peerUsername = state.peerUsername
+            ).apply {
+                put("reason", reason)
+            }
+            signalSender.sendSignal(eventType, currentUserId, payload)
         }
-        signalSender.sendSignal(eventType, currentUserId, payload)
     }
 
     private fun sendMediaStateUpdate(state: CallSessionState) {
