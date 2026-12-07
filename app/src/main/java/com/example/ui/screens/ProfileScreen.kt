@@ -33,6 +33,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.AlternateEmail
 import androidx.compose.material.icons.filled.Cake
@@ -52,6 +53,7 @@ import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Verified
+import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.QrCode
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -98,6 +100,7 @@ import coil.request.ImageRequest
 import com.example.R
 import com.example.data.model.ADMIN_GMAIL
 import com.example.data.model.ProfileVisibilityMode
+import com.example.data.model.StoryItem
 import com.example.data.model.ThemeMode
 import com.example.data.model.UserProfile
 import com.example.data.network.NetworkStatus
@@ -155,6 +158,9 @@ fun ProfileScreen(
     pendingModerationCount: Int = 0,
     onOpenAdminModeration: () -> Unit = {},
     onOpenQrCode: () -> Unit = {},
+    myStories: List<StoryItem> = emptyList(),
+    onOpenMyStory: (List<StoryItem>) -> Unit = {},
+    onPostStoryClick: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var isSearchVisible by remember { mutableStateOf(false) }
@@ -404,6 +410,14 @@ fun ProfileScreen(
                             onClick = launchBannerPicker
                         )
 
+                        val hasActiveStory = myStories.isNotEmpty()
+                        val totalStoryViews = remember(myStories) {
+                            myStories.flatMap { it.viewedByUids }
+                                .filter { it.isNotBlank() }
+                                .distinct()
+                                .size
+                        }
+
                         // Circular Profile Avatar + Set Name / Verified / @Username / Online status
                         Row(
                             modifier = Modifier
@@ -414,22 +428,32 @@ fun ProfileScreen(
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(96.dp)
+                                    .size(98.dp)
                                     .testTag("profile_avatar_container")
                             ) {
                                 AvatarCircle(
                                     name = displayName,
                                     photoData = profile?.photoData,
+                                    hasStoryRing = hasActiveStory,
+                                    storyRingSeen = false,
                                     size = 94.dp,
-                                    borderColor = MaterialTheme.colorScheme.surface,
+                                    borderColor = if (hasActiveStory) null else MaterialTheme.colorScheme.surface,
                                     modifier = Modifier
+                                        .align(Alignment.Center)
                                         .clip(CircleShape)
-                                        .clickable(enabled = !isUploadingPhoto, onClick = launchPhotoPicker)
+                                        .clickable(enabled = !isUploadingPhoto) {
+                                            if (hasActiveStory) {
+                                                onOpenMyStory(myStories)
+                                            } else {
+                                                launchPhotoPicker()
+                                            }
+                                        }
                                         .testTag("profile_avatar_button")
                                 )
                                 if (isUploadingPhoto) {
                                     Box(
                                         modifier = Modifier
+                                            .align(Alignment.Center)
                                             .size(94.dp)
                                             .clip(CircleShape)
                                             .background(Color.Black.copy(alpha = 0.45f)),
@@ -444,7 +468,27 @@ fun ProfileScreen(
                                         )
                                     }
                                 }
-                                // Green circular camera badge matching reference screenshot
+                                // Top-right '+' badge to post a 24h story directly from the profile avatar
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .size(28.dp)
+                                        .shadow(4.dp, CircleShape)
+                                        .clip(CircleShape)
+                                        .background(EmeraldMid)
+                                        .border(2.dp, MaterialTheme.colorScheme.surface, CircleShape)
+                                        .clickable(onClick = onPostStoryClick)
+                                        .testTag("profile_add_story_plus"),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Add,
+                                        contentDescription = stringResource(R.string.profile_add_story),
+                                        tint = Color.White,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                                // Green circular camera badge to change profile photo anytime
                                 Box(
                                     modifier = Modifier
                                         .align(Alignment.BottomEnd)
@@ -459,7 +503,7 @@ fun ProfileScreen(
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.CameraAlt,
-                                        contentDescription = "Change profile photo",
+                                        contentDescription = stringResource(R.string.profile_change_photo),
                                         tint = Color.White,
                                         modifier = Modifier.size(16.dp)
                                     )
@@ -573,6 +617,37 @@ fun ProfileScreen(
                                         },
                                         modifier = Modifier.testTag("profile_online_status_text")
                                     )
+                                }
+                                if (hasActiveStory) {
+                                    Surface(
+                                        modifier = Modifier
+                                            .padding(top = 4.dp)
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .clickable { onOpenMyStory(myStories) }
+                                            .testTag("profile_active_story_pill"),
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = EmeraldBright.copy(alpha = 0.14f),
+                                        border = BorderStroke(1.dp, EmeraldBright.copy(alpha = 0.35f))
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Visibility,
+                                                contentDescription = stringResource(R.string.profile_view_story),
+                                                tint = EmeraldDark,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                            Text(
+                                                text = "Story live • $totalStoryViews ${if (totalStoryViews == 1) "view" else "views"}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = EmeraldDark
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }

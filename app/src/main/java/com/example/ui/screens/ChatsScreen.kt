@@ -1140,7 +1140,6 @@ private fun StoriesStripRow(
             .values
             .toList()
     }
-    val myAllSeen = myStories.isNotEmpty() && myStories.all { it.id in seenStoryIds }
 
     Row(
         modifier = Modifier
@@ -1166,7 +1165,7 @@ private fun StoriesStripRow(
                     name = profile?.displayName?.ifBlank { "My Story" } ?: "My Story",
                     photoData = profile?.photoData,
                     hasStoryRing = myStories.isNotEmpty(),
-                    storyRingSeen = myAllSeen,
+                    storyRingSeen = false,
                     size = 56.dp
                 )
                 Box(

@@ -839,6 +839,14 @@ private fun NomiChatMainShell(
     }
 
     val profile = (profileState as? UiState.Success)?.data
+    val myStories = remember(activeStories, profile?.userId, profile?.username) {
+        val uid = profile?.userId.orEmpty()
+        val handle = profile?.username.orEmpty()
+        activeStories.filter { story ->
+            (uid.isNotBlank() && story.userId == uid) ||
+                (handle.isNotBlank() && story.authorUsername.equals(handle, ignoreCase = true))
+        }
+    }
 
     Box(
         modifier = Modifier.fillMaxSize(),
@@ -1033,6 +1041,11 @@ private fun NomiChatMainShell(
                         pendingModerationCount = pendingModerationCount,
                         onOpenAdminModeration = { if (isAdminSession) isAdminPanelOpen = true },
                         onOpenQrCode = { isQrCodeOpen = true },
+                        myStories = myStories,
+                        onOpenMyStory = { group ->
+                            activeStoryAuthorKey = group.firstOrNull()?.let { it.userId.ifBlank { it.authorUsername } }
+                        },
+                        onPostStoryClick = openStorySourceChooser,
                         onConnectGoogleSyncClick = {
                             if (!networkStatus.isConnected) {
                                 onShowGlobalPopup("Connect to Wi-Fi or mobile data to enable Cloud Sync.")

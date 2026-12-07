@@ -176,6 +176,7 @@ data class WsEnvelope(
                     "story", "story_post" -> WsEventType.STORY_POST
                     "story_view", "view_story" -> WsEventType.STORY_VIEW
                     "story_react", "react_story" -> WsEventType.STORY_REACT
+                    "story_delete", "delete_story", "remove_story" -> WsEventType.STORY_DELETE
                     "auth", "auth_resume", "authenticated" -> WsEventType.AUTH_RESUME
                     "auth_register", "register", "signup" -> WsEventType.AUTH_REGISTER
                     "auth_login", "login", "authenticate" -> WsEventType.AUTH_LOGIN

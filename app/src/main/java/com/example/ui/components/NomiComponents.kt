@@ -57,8 +57,13 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -263,16 +268,34 @@ fun AvatarCircle(
         } else {
             Brush.sweepGradient(
                 listOf(
-                    Color(0xFF00E5FF),
-                    Color(0xFF00E676),
-                    Color(0xFFFFD600),
-                    Color(0xFFFF4081),
-                    Color(0xFF7C4DFF),
-                    Color(0xFF00E5FF)
+                    Color(0xFFFF1744), // Red
+                    Color(0xFFFF9100), // Orange
+                    Color(0xFFFFEA00), // Yellow
+                    Color(0xFF00E676), // Green
+                    Color(0xFF00E5FF), // Cyan
+                    Color(0xFF2979FF), // Blue
+                    Color(0xFFD500F9), // Violet
+                    Color(0xFFFF1744)  // Wrap back to Red for seamless rotation
                 )
             )
         }
     }
+    val ringRotation = if (hasStoryRing && !storyRingSeen) {
+        val infiniteTransition = rememberInfiniteTransition(label = "story_rainbow_ring")
+        val animatedAngle by infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 2800, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "story_rainbow_rotation"
+        )
+        animatedAngle
+    } else {
+        0f
+    }
+    val ringStrokeWidth = if (size >= 72.dp) 3.dp else 2.4.dp
     val innerSize = when {
         hasStoryRing -> (size - 10.dp).coerceAtLeast(24.dp)
         borderColor != null -> (size - 5.dp).coerceAtLeast(24.dp)
@@ -287,9 +310,14 @@ fun AvatarCircle(
             Box(
                 modifier = Modifier
                     .size(size)
+                    .graphicsLayer { rotationZ = ringRotation }
                     .clip(CircleShape)
-                    .border(2.2.dp, ringBrush, CircleShape)
-                    .padding(2.5.dp)
+                    .border(ringStrokeWidth, ringBrush, CircleShape)
+                    .testTag(if (storyRingSeen) "story_seen_ring" else "story_rainbow_ring")
+            )
+            Box(
+                modifier = Modifier
+                    .size((size - ringStrokeWidth * 2).coerceAtLeast(24.dp))
                     .clip(CircleShape)
                     .background(MaterialTheme.colorScheme.surface)
             )

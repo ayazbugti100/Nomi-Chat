@@ -259,7 +259,7 @@ class LocalAuthStore(val context: Context) {
                 return@withContext LocalAuthOutcome.Error("Invalid username or password.")
             }
             if (account.optString("accountStatus", "active") == "banned") {
-                return@withContext LocalAuthOutcome.Banned("Your ID is banned")
+                return@withContext LocalAuthOutcome.Banned("Your account is banned.")
             }
             LocalAuthOutcome.Success(accountKey)
         }
@@ -279,7 +279,7 @@ class LocalAuthStore(val context: Context) {
             val account = root.optJSONObject(accountKey)
                 ?: return@withContext LocalAuthOutcome.Error("User not found.")
             if (account.optString("accountStatus", "active") == "banned") {
-                return@withContext LocalAuthOutcome.Banned("Your ID is banned")
+                return@withContext LocalAuthOutcome.Banned("Your account is banned.")
             }
             LocalAuthOutcome.Success(accountKey)
         }
@@ -813,7 +813,10 @@ class LocalAuthStore(val context: Context) {
                                     val vObj = viewsArr.optJSONObject(v) ?: continue
                                     val uid = vObj.optString("viewerUid")
                                     if (uid.isBlank()) continue
-                                    val vAcc = root.optJSONObject(uid)
+                                    val vHandle = vObj.optString("viewerUsername", "")
+                                    val vAccKey = findAccountKeyByUsernameUnlocked(root, uid)
+                                        ?: vHandle.takeIf { it.isNotBlank() }?.let { findAccountKeyByUsernameUnlocked(root, it) }
+                                    val vAcc = vAccKey?.let { root.optJSONObject(it) }
                                     val livePhoto = if (vAcc != null && !vAcc.isNull("photoData")) {
                                         vAcc.optString("photoData").takeIf { it.isNotBlank() }
                                     } else {
@@ -2794,13 +2797,30 @@ class LocalAuthStore(val context: Context) {
                 targetObj.put("updatedAtSec", System.currentTimeMillis() / 1000L)
 
                 if (updatedStatus == "banned") {
+                    targetObj.put("bannedByAdmin", true)
                     val peerKey = findAccountKeyByUsernameUnlocked(root, contact.peerUid.ifBlank { contact.username })
                     if (peerKey != null) {
                         root.optJSONObject(peerKey)?.apply {
                             put("accountStatus", "banned")
+                            put("bannedByAdmin", true)
                             put("reportCount", updatedCount)
                             put("updatedAtSec", System.currentTimeMillis() / 1000L)
                             root.put(peerKey, this)
+                        }
+                    } else {
+                        // Also suspend any account record matching contact username
+                        val cleanPeerHandle = NomiChatRepository.normalizeUsername(contact.username)
+                        if (cleanPeerHandle.isNotBlank()) {
+                            val accKey = findAccountKeyByUsernameUnlocked(root, cleanPeerHandle)
+                            if (accKey != null) {
+                                root.optJSONObject(accKey)?.apply {
+                                    put("accountStatus", "banned")
+                                    put("bannedByAdmin", true)
+                                    put("reportCount", updatedCount)
+                                    put("updatedAtSec", System.currentTimeMillis() / 1000L)
+                                    root.put(accKey, this)
+                                }
+                            }
                         }
                     }
                 }
@@ -2809,21 +2829,25 @@ class LocalAuthStore(val context: Context) {
                 writeRootUnlocked(root)
 
                 val feedback = if (updatedStatus == "banned") {
-                    "Thanks for reporting ${contact.name}. This account has been suspended."
+                    "Thanks for reporting ${contact.name}. This account has been permanently banned due to community reports."
                 } else {
                     "Thank you for reporting ${contact.name}. Our moderation team will review this account."
                 }
                 ReportOutcome(ok = true, message = feedback, status = updatedStatus, count = updatedCount)
             }
             if (outcome.ok) {
+                val isPermBanned = outcome.status == "banned" || outcome.count >= BAN_REPORT_LIMIT
                 appendModerationAlert(
-                    alertType = "report",
+                    alertType = if (isPermBanned) "auto_permanent_ban" else "report",
                     reportedUid = contact.peerUid.ifBlank { contact.username },
                     reportedUsername = contact.username.ifBlank { contact.name },
                     reportedDisplayName = contact.name,
                     reporterUid = usernameKey,
                     reporterUsername = reporterUsername.ifBlank { usernameKey },
-                    reason = reason.ifBlank { "Other" }
+                    reason = if (isPermBanned) "Reached ${outcome.count} reports (Auto Permanent Ban). Sent alert to admin $ADMIN_GMAIL." else (reason.ifBlank { "Other" }),
+                    aiRecommendation = if (isPermBanned) "BANNED" else "REVIEW",
+                    aiRiskLevel = if (isPermBanned) "HIGH" else "MEDIUM",
+                    aiAnalysis = if (isPermBanned) "Account automatically permanently banned after ${outcome.count} user reports. Notification dispatched to admin $ADMIN_GMAIL." else "New report submitted."
                 )
             }
             outcome
@@ -3671,10 +3695,10 @@ class LocalAuthStore(val context: Context) {
             put("aiRiskLevel", aiRiskLevel)
             put("aiAnalysis", aiAnalysis.take(400))
             put("aiPrompt", aiPrompt.take(300))
-            put("status", "pending")
-            put("adminEmail", "")
+            put("status", if (alertType == "auto_permanent_ban") "auto_banned_notified" else "pending")
+            put("adminEmail", ADMIN_GMAIL)
             put("createdAtMs", nowMs)
-            put("resolvedAtMs", 0L)
+            put("resolvedAtMs", if (alertType == "auto_permanent_ban") nowMs else 0L)
         }
         mutex.withLock {
             val arr = readModerationAlertsUnlocked()
@@ -4478,6 +4502,39 @@ class LocalAuthStore(val context: Context) {
                 current.put("messages", localMsgs)
             }
 
+            var hasStoryChange = false
+            payload.optJSONArray("stories")?.let { remoteStories ->
+                val localStories = current.optJSONArray("stories") ?: JSONArray()
+                val byId = LinkedHashMap<String, JSONObject>()
+                val nowMs = System.currentTimeMillis()
+                for (i in 0 until localStories.length()) {
+                    val s = localStories.optJSONObject(i) ?: continue
+                    val sid = s.optString("id")
+                    if (sid.isNotBlank() && s.optLong("expiresAtMs", 0L) > nowMs) {
+                        byId[sid] = s
+                    }
+                }
+                for (i in 0 until remoteStories.length()) {
+                    val rs = remoteStories.optJSONObject(i) ?: continue
+                    val sid = rs.optString("id").ifBlank { rs.optString("storyId") }
+                    if (sid.isBlank()) continue
+                    val exp = rs.optLong("expiresAtMs", rs.optLong("createdAtMs", nowMs) + STORY_DURATION_MS)
+                    if (exp <= nowMs) continue
+                    val existing = byId[sid]
+                    if (existing == null) {
+                        val clone = JSONObject(rs.toString()).apply {
+                            put("id", sid)
+                            put("expiresAtMs", exp)
+                        }
+                        byId[sid] = clone
+                        hasStoryChange = true
+                    }
+                }
+                if (hasStoryChange) {
+                    current.put("stories", JSONArray(byId.values.sortedByDescending { it.optLong("createdAtMs", 0L) }))
+                }
+            }
+
             if (consolidateDuplicateChatThreadsUnlocked(root, resolvedKey, current)) {
                 hasContactChange = true
                 hasMessageChange = true
@@ -4492,7 +4549,7 @@ class LocalAuthStore(val context: Context) {
                 notifyProfile = hasProfileChange,
                 notifyContacts = hasContactChange || touchedContactIds.isNotEmpty(),
                 notifyMessages = hasMessageChange || touchedContactIds.isNotEmpty(),
-                notifyStories = false
+                notifyStories = hasStoryChange
             )
         }
     }
@@ -4501,6 +4558,7 @@ class LocalAuthStore(val context: Context) {
         val storyId = payload.optString("storyId", "")
         val viewerUid = payload.optString("viewerUid", "")
             .ifBlank { payload.optString("userId", "") }
+            .ifBlank { payload.optString("senderUserId", "") }
             .ifBlank { payload.optString("from", "") }
             .ifBlank { payload.optString("sender", "") }
         val viewerUsername = payload.optString("viewerUsername", viewerUid).ifBlank { viewerUid }
@@ -4512,16 +4570,22 @@ class LocalAuthStore(val context: Context) {
 
         mutex.withLock {
             val root = readRootUnlocked()
-            var modified = false
+            var anyModified = false
             val keys = root.keys()
             while (keys.hasNext()) {
                 val accKey = keys.next()
                 val acc = root.optJSONObject(accKey) ?: continue
                 val storiesArr = acc.optJSONArray("stories") ?: continue
+                var accModified = false
                 for (i in 0 until storiesArr.length()) {
                     val sObj = storiesArr.optJSONObject(i) ?: continue
                     if (sObj.optString("id") == storyId) {
-                        if (accKey == viewerUid || acc.optString("username").equals(viewerUsername, ignoreCase = true)) {
+                        val ownerUid = acc.optString("userId", accKey)
+                        val ownerHandle = acc.optString("username", "")
+                        if (accKey == viewerUid ||
+                            ownerUid == viewerUid ||
+                            (ownerHandle.isNotBlank() && ownerHandle.equals(viewerUsername, ignoreCase = true))
+                        ) {
                             continue
                         }
                         val viewedArr = sObj.optJSONArray("viewedByUids") ?: JSONArray()
@@ -4536,7 +4600,7 @@ class LocalAuthStore(val context: Context) {
                         if (!alreadyInViewed) {
                             viewedArr.put(viewerUid)
                             sObj.put("viewedByUids", viewedArr)
-                            modified = true
+                            accModified = true
                         }
 
                         val viewsArr = sObj.optJSONArray("views") ?: JSONArray()
@@ -4563,36 +4627,51 @@ class LocalAuthStore(val context: Context) {
                                 }
                             )
                             sObj.put("views", viewsArr)
-                            modified = true
+                            accModified = true
+                        } else if (viewerPhoto != null && existingViewObj.isNull("viewerPhotoData")) {
+                            existingViewObj.put("viewerPhotoData", viewerPhoto)
+                            accModified = true
                         }
                     }
                 }
-                if (modified) {
+                if (accModified) {
                     acc.put("stories", storiesArr)
                     root.put(accKey, acc)
+                    anyModified = true
                 }
             }
-            if (modified) {
-                writeRootUnlocked(root)
+            if (anyModified) {
+                writeRootUnlocked(
+                    root = root,
+                    notifyProfile = false,
+                    notifyContacts = false,
+                    notifyMessages = false,
+                    notifyStories = true
+                )
             }
         }
     }
 
     suspend fun applyRemoteStoryReaction(payload: JSONObject) = withContext(Dispatchers.IO) {
         val storyId = payload.optString("storyId", "")
-        val viewerUid = payload.optString("viewerUid", "").ifBlank { payload.optString("userId", "") }
+        val viewerUid = payload.optString("viewerUid", "")
+            .ifBlank { payload.optString("userId", "") }
+            .ifBlank { payload.optString("senderUserId", "") }
+        val viewerUsername = payload.optString("viewerUsername", viewerUid).ifBlank { viewerUid }
+        val viewerName = payload.optString("viewerName", viewerUsername).ifBlank { viewerUsername }
         val liked = if (payload.has("liked")) payload.optBoolean("liked") else null
         val reactionEmoji = if (payload.has("reactionEmoji")) payload.optString("reactionEmoji") else null
         if (storyId.isBlank() || viewerUid.isBlank()) return@withContext
 
         mutex.withLock {
             val root = readRootUnlocked()
-            var modified = false
+            var anyModified = false
             val keys = root.keys()
             while (keys.hasNext()) {
                 val accKey = keys.next()
                 val acc = root.optJSONObject(accKey) ?: continue
                 val storiesArr = acc.optJSONArray("stories") ?: continue
+                var accModified = false
                 for (i in 0 until storiesArr.length()) {
                     val sObj = storiesArr.optJSONObject(i) ?: continue
                     if (sObj.optString("id") == storyId) {
@@ -4605,38 +4684,71 @@ class LocalAuthStore(val context: Context) {
                             }
                             if (liked) newLikedArr.put(viewerUid)
                             sObj.put("likedByUids", newLikedArr)
-                            modified = true
+                            accModified = true
                         }
                         val viewsArr = sObj.optJSONArray("views") ?: JSONArray()
+                        var matchedView: JSONObject? = null
                         for (v in 0 until viewsArr.length()) {
                             val vObj = viewsArr.optJSONObject(v) ?: continue
-                            if (vObj.optString("viewerUid") == viewerUid) {
-                                if (liked != null) vObj.put("liked", liked)
-                                if (reactionEmoji != null) vObj.put("reactionEmoji", reactionEmoji)
-                                modified = true
+                            val vUid = vObj.optString("viewerUid")
+                            val vUser = vObj.optString("viewerUsername")
+                            if (vUid == viewerUid || (viewerUsername.isNotBlank() && vUser.equals(viewerUsername, ignoreCase = true))) {
+                                matchedView = vObj
+                                break
                             }
+                        }
+                        if (matchedView != null) {
+                            if (liked != null) matchedView.put("liked", liked)
+                            if (reactionEmoji != null) matchedView.put("reactionEmoji", reactionEmoji)
+                            accModified = true
+                        } else {
+                            viewsArr.put(
+                                JSONObject().apply {
+                                    put("viewerUid", viewerUid)
+                                    put("viewerName", viewerName)
+                                    put("viewerUsername", viewerUsername)
+                                    put("viewerPhotoData", JSONObject.NULL)
+                                    put("liked", liked ?: false)
+                                    put("reactionEmoji", reactionEmoji.orEmpty())
+                                    put("viewedAtMs", System.currentTimeMillis())
+                                }
+                            )
+                            sObj.put("views", viewsArr)
+                            accModified = true
                         }
                     }
                 }
-                if (modified) {
+                if (accModified) {
                     acc.put("stories", storiesArr)
                     root.put(accKey, acc)
+                    anyModified = true
                 }
             }
-            if (modified) {
-                writeRootUnlocked(root)
+            if (anyModified) {
+                writeRootUnlocked(
+                    root = root,
+                    notifyProfile = false,
+                    notifyContacts = false,
+                    notifyMessages = false,
+                    notifyStories = true
+                )
             }
         }
     }
 
     suspend fun applyRemoteStoryPost(payload: JSONObject) = withContext(Dispatchers.IO) {
-        val storyId = payload.optString("storyId", "")
+        val storyId = payload.optString("storyId", "").ifBlank { payload.optString("id", "") }
         val authorUid = payload.optString("userId", "").ifBlank { payload.optString("authorUid", "") }
         val authorUsername = payload.optString("authorUsername", "").ifBlank { payload.optString("username", authorUid) }
         val authorName = payload.optString("authorName", "").ifBlank { payload.optString("displayName", authorUsername) }
         val authorPhoto = if (payload.isNull("authorPhotoData")) null else payload.optString("authorPhotoData").takeIf { it.isNotBlank() }
         val mediaData = payload.optString("mediaData", "")
         if (storyId.isBlank() || authorUid.isBlank() || mediaData.isBlank()) return@withContext
+
+        val nowMs = System.currentTimeMillis()
+        val createdAtMs = payload.optLong("createdAtMs", nowMs)
+        val expiresAtMs = payload.optLong("expiresAtMs", createdAtMs + STORY_DURATION_MS)
+        if (expiresAtMs <= nowMs) return@withContext
 
         mutex.withLock {
             val root = readRootUnlocked()
@@ -4650,15 +4762,17 @@ class LocalAuthStore(val context: Context) {
                 if (authorPhoto != null) put("photoData", authorPhoto)
             }
             val storiesArr = acc.optJSONArray("stories") ?: JSONArray()
-            var existingIndex = -1
+            val keptStories = JSONArray()
+            var existingObj: JSONObject? = null
             for (i in 0 until storiesArr.length()) {
                 val s = storiesArr.optJSONObject(i) ?: continue
                 if (s.optString("id") == storyId) {
-                    existingIndex = i
-                    break
+                    existingObj = s
+                } else if (s.optLong("expiresAtMs", 0L) > nowMs) {
+                    keptStories.put(s)
                 }
             }
-            val storyObj = if (existingIndex >= 0) storiesArr.getJSONObject(existingIndex) else JSONObject()
+            val storyObj = existingObj ?: JSONObject()
             storyObj.put("id", storyId)
             storyObj.put("userId", authorUid)
             storyObj.put("authorName", authorName)
@@ -4679,18 +4793,63 @@ class LocalAuthStore(val context: Context) {
             if (!storyObj.has("viewedByUids")) storyObj.put("viewedByUids", JSONArray())
             if (!storyObj.has("likedByUids")) storyObj.put("likedByUids", JSONArray())
             if (!storyObj.has("views")) storyObj.put("views", JSONArray())
-            val createdAtMs = payload.optLong("createdAtMs", System.currentTimeMillis())
             storyObj.put("createdAtMs", createdAtMs)
-            storyObj.put("expiresAtMs", payload.optLong("expiresAtMs", createdAtMs + STORY_DURATION_MS))
+            storyObj.put("expiresAtMs", expiresAtMs)
 
-            if (existingIndex >= 0) {
-                storiesArr.put(existingIndex, storyObj)
-            } else {
-                storiesArr.put(storyObj)
+            val updatedStories = JSONArray()
+            updatedStories.put(storyObj)
+            for (i in 0 until keptStories.length()) {
+                updatedStories.put(keptStories.getJSONObject(i))
             }
-            acc.put("stories", storiesArr)
+            acc.put("stories", updatedStories)
             root.put(resolvedKey, acc)
-            writeRootUnlocked(root)
+            writeRootUnlocked(
+                root = root,
+                notifyProfile = false,
+                notifyContacts = false,
+                notifyMessages = false,
+                notifyStories = true
+            )
+        }
+    }
+
+    suspend fun applyRemoteStoryDelete(payload: JSONObject) = withContext(Dispatchers.IO) {
+        val storyId = payload.optString("storyId", "").ifBlank { payload.optString("id", "") }
+        if (storyId.isBlank()) return@withContext
+
+        mutex.withLock {
+            val root = readRootUnlocked()
+            var anyChanged = false
+            val keys = root.keys()
+            while (keys.hasNext()) {
+                val accKey = keys.next()
+                val acc = root.optJSONObject(accKey) ?: continue
+                val storiesArr = acc.optJSONArray("stories") ?: continue
+                val kept = JSONArray()
+                var accChanged = false
+                for (i in 0 until storiesArr.length()) {
+                    val item = storiesArr.optJSONObject(i) ?: continue
+                    if (item.optString("id") == storyId) {
+                        accChanged = true
+                    } else {
+                        kept.put(item)
+                    }
+                }
+                if (accChanged) {
+                    acc.put("stories", kept)
+                    root.put(accKey, acc)
+                    anyChanged = true
+                }
+            }
+            if (anyChanged) {
+                writeRootUnlocked(
+                    root = root,
+                    notifyProfile = false,
+                    notifyContacts = false,
+                    notifyMessages = false,
+                    notifyStories = true
+                )
+            }
         }
     }
 
@@ -4930,6 +5089,23 @@ class LocalAuthStore(val context: Context) {
     private fun formatVoiceDuration(durationSec: Long): String {
         val sec = durationSec.coerceAtLeast(0L)
         return String.format(Locale.US, "%d:%02d", sec / 60L, sec % 60L)
+    }
+
+    suspend fun getLastIncomingMessageSnapshot(userKey: String, contactId: String): ChatMessage? = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val root = readRootUnlocked()
+            val key = findAccountKeyByUsernameUnlocked(root, userKey) ?: return@withLock null
+            val acc = root.optJSONObject(key) ?: return@withLock null
+            val effectiveContactId = resolveContactIdUnlocked(acc, contactId)
+            val arr = acc.optJSONObject("messages")?.optJSONArray(effectiveContactId) ?: return@withLock null
+            for (i in arr.length() - 1 downTo 0) {
+                val obj = arr.optJSONObject(i) ?: continue
+                if (obj.optString("sender") == "them") {
+                    return@withLock jsonToChatMessage(obj)
+                }
+            }
+            null
+        }
     }
 }
 

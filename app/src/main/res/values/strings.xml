@@ -108,5 +108,8 @@
     <string name="qr_flash_desc">Toggle flash</string>
     <string name="qr_no_code_in_image">No QR code found in that image.</string>
     <string name="qr_flash_unavailable">Flashlight is unavailable on this device.</string>
+    <string name="profile_add_story">Add story</string>
+    <string name="profile_view_story">View active story and views</string>
+    <string name="profile_change_photo">Change profile photo</string>
 </resources>
 

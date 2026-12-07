@@ -60,6 +60,7 @@ import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.Group
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -1699,7 +1700,7 @@ fun StoryViewerScreen(
         observeStoryViews(story.id)
     }.collectAsStateWithLifecycle(initialValue = emptyList())
 
-    val liveViewCount = max(viewsList.size, story.viewedByUids.size)
+    val liveViewCount = max(viewsList.size, story.viewedByUids.count { it.isNotBlank() })
     var optimisticLiked by remember(story.id, story.likedByUids) {
         mutableStateOf(currentUserId in story.likedByUids)
     }
@@ -1872,7 +1873,7 @@ fun StoryViewerScreen(
                         name = story.authorName,
                         photoData = story.authorPhotoData,
                         hasStoryRing = true,
-                        storyRingSeen = true,
+                        storyRingSeen = !isOwner,
                         size = 40.dp
                     )
                     Column(modifier = Modifier.weight(1f)) {
@@ -1955,11 +1956,11 @@ fun StoryViewerScreen(
                         .clickable { showViewsSheet = true }
                         .testTag("story_viewer_views_button"),
                     shape = RoundedCornerShape(24.dp),
-                    color = Color.White.copy(alpha = 0.16f),
-                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.25f))
+                    color = Color.White.copy(alpha = 0.18f),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.28f))
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
@@ -1969,11 +1970,29 @@ fun StoryViewerScreen(
                             tint = EmeraldBright,
                             modifier = Modifier.size(18.dp)
                         )
+                        if (viewsList.isNotEmpty()) {
+                            Row(horizontalArrangement = Arrangement.spacedBy((-6).dp)) {
+                                viewsList.take(3).forEach { viewer ->
+                                    AvatarCircle(
+                                        name = viewer.viewerName.ifBlank { viewer.viewerUsername.ifBlank { "V" } },
+                                        photoData = viewer.viewerPhotoData,
+                                        size = 22.dp,
+                                        borderColor = Color.White
+                                    )
+                                }
+                            }
+                        }
                         Text(
                             text = if (liveViewCount == 1) "Views • 1" else "Views • $liveViewCount",
                             style = MaterialTheme.typography.labelLarge,
                             color = Color.White,
                             fontWeight = FontWeight.Bold
+                        )
+                        Icon(
+                            imageVector = Icons.Default.KeyboardArrowUp,
+                            contentDescription = "Open story viewers",
+                            tint = Color.White.copy(alpha = 0.85f),
+                            modifier = Modifier.size(18.dp)
                         )
                     }
                 }
