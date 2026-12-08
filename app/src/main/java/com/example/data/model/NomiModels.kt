@@ -262,6 +262,7 @@ data class StoryItem(
     val overlayText: String = "",
     val overlayColorHex: Long = 0xFFFFFFFFL,
     val overlayYFraction: Double = 0.5,
+    val overlayXFraction: Double = 0.5,
     val stickersJson: String = "",
     val drawingJson: String = "",
     val cropMode: String = "crop",

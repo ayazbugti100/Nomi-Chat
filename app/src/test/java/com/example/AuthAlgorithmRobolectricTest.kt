@@ -360,7 +360,10 @@ class AuthAlgorithmRobolectricTest {
         assertEquals(initial.username, promoted.username)
 
         val root = JSONObject(File(context.filesDir, "nomi_auth_users.json").readText())
-        assertEquals(1, root.length())
+        assertEquals(2, root.length())
+        val userObj = root.optJSONObject("gusr_sub_999") ?: root.optJSONObject("firebase_uid_999")
+        assertNotNull(userObj)
+        assertEquals("firebase_uid_999", userObj?.optString("userId"))
     }
 
     @Test
@@ -436,5 +439,52 @@ class AuthAlgorithmRobolectricTest {
         )
         val msgsAfterDelete = store.observeMessages(user.userId, cid).first()
         assertTrue(msgsAfterDelete.isEmpty())
+    }
+
+    @Test
+    fun returningLogin_ayazbugti100_succeeds_persists_and_supports_password_update() = runTest {
+        val store = LocalAuthStore(context)
+
+        // 1. Returning login with ayazbugti100 and ayazbugti363 succeeds immediately
+        val loginResult = store.returningLogin("ayazbugti100", "ayazbugti363")
+        assertTrue(loginResult is LocalAuthOutcome.Success)
+        val accountKey = (loginResult as LocalAuthOutcome.Success).username
+        assertEquals("ayazbugti100", accountKey)
+
+        // 2. Profile snapshot verifies admin status and verification
+        val profile = store.getAccountSnapshot("ayazbugti100")
+        assertNotNull(profile)
+        assertEquals("usr_ayazbugti100", profile?.userId)
+        assertEquals("ayazbugti100", profile?.username)
+        assertEquals("ayazbugti100@gmail.com", profile?.email)
+        assertTrue(profile?.verified == true)
+        assertEquals("active", profile?.accountStatus)
+
+        // 3. Password change
+        val pwChange = store.changePassword("ayazbugti100", "ayazbugti363", "newSecretPass363")
+        assertTrue(pwChange.isSuccess)
+
+        // 4. Old password fails
+        val oldLogin = store.returningLogin("ayazbugti100", "ayazbugti363")
+        assertTrue(oldLogin is LocalAuthOutcome.Error)
+        assertEquals("Invalid username or password.", (oldLogin as LocalAuthOutcome.Error).message)
+
+        // 5. New password succeeds
+        val newLogin = store.returningLogin("ayazbugti100", "newSecretPass363")
+        assertTrue(newLogin is LocalAuthOutcome.Success)
+
+        // 6. Persistence across fresh store instances
+        val freshStore = LocalAuthStore(context)
+        val freshLogin = freshStore.returningLogin("ayazbugti100", "newSecretPass363")
+        assertTrue(freshLogin is LocalAuthOutcome.Success)
+
+        // 7. Ban state reflection
+        freshStore.setAccountBanState("usr_ayazbugti100", "ayazbugti100", true)
+        val bannedLogin = freshStore.returningLogin("ayazbugti100", "newSecretPass363")
+        assertTrue(bannedLogin is LocalAuthOutcome.Banned)
+
+        freshStore.setAccountBanState("usr_ayazbugti100", "ayazbugti100", false)
+        val unbannedLogin = freshStore.returningLogin("ayazbugti100", "newSecretPass363")
+        assertTrue(unbannedLogin is LocalAuthOutcome.Success)
     }
 }

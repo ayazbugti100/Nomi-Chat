@@ -50,6 +50,7 @@ interface NomiDataSource {
         overlayText: String = "",
         overlayColorHex: Long = 0xFFFFFFFFL,
         overlayYFraction: Double = 0.5,
+        overlayXFraction: Double = 0.5,
         stickersJson: String = "",
         drawingJson: String = "",
         cropMode: String = "crop",

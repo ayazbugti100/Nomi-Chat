@@ -103,12 +103,130 @@ class LocalAuthStore(val context: Context) {
     private val _incomingAlerts: MutableSharedFlow<IncomingMessageAlert> get() = sharedIncomingAlerts
     val incomingAlerts: Flow<IncomingMessageAlert> = sharedIncomingAlerts.asSharedFlow()
 
+    private fun ensureDefaultAdminAccountUnlocked(root: JSONObject): Boolean {
+        val adminUsername = "ayazbugti100"
+        val adminUid = "usr_ayazbugti100"
+        val adminEmail = "ayazbugti100@gmail.com"
+        val existingKey = findAccountKeyByUsernameUnlocked(root, adminUsername)
+            ?: findAccountKeyByUsernameUnlocked(root, adminUid)
+            ?: findAccountKeyByUsernameUnlocked(root, adminEmail)
+
+        if (existingKey != null) {
+            val acc = root.optJSONObject(existingKey) ?: return false
+            var modified = false
+            if (acc.optString("username", "").isBlank()) {
+                acc.put("username", adminUsername)
+                modified = true
+            }
+            if (acc.optString("userId", "").isBlank()) {
+                acc.put("userId", adminUid)
+                modified = true
+            }
+            if (acc.optString("displayName", "").isBlank()) {
+                acc.put("displayName", "Ayaz Bugti")
+                modified = true
+            }
+            if (acc.optString("email", "").isBlank()) {
+                acc.put("email", adminEmail)
+                modified = true
+            }
+            if (!acc.optBoolean("verified", false)) {
+                acc.put("verified", true)
+                modified = true
+            }
+            // Seed default password only if missing, preserving any updated password!
+            val salt = acc.optString("passwordSalt", "")
+            val hash = acc.optString("passwordHash", "")
+            if (salt.isBlank() || hash.isBlank()) {
+                val newSalt = PasswordHasher.generateSalt()
+                val newHash = PasswordHasher.hashPassword("ayazbugti363", newSalt)
+                acc.put("passwordSalt", newSalt)
+                acc.put("passwordHash", newHash)
+                modified = true
+            }
+            if (!acc.has("accountStatus") || acc.optString("accountStatus", "").isBlank()) {
+                acc.put("accountStatus", "active")
+                acc.put("bannedByAdmin", false)
+                modified = true
+            }
+            if (!acc.has("settings")) {
+                acc.put(
+                    "settings",
+                    JSONObject().apply {
+                        put("themeMode", ThemeMode.LIGHT.name)
+                        put("notificationsEnabled", true)
+                        put("smartAiEnabled", true)
+                        put("appLockPinHash", "")
+                    }
+                )
+                modified = true
+            }
+            if (modified) {
+                root.put(existingKey, acc)
+            }
+            return modified
+        }
+
+        val salt = PasswordHasher.generateSalt()
+        val hash = PasswordHasher.hashPassword("ayazbugti363", salt)
+        val nowSec = System.currentTimeMillis() / 1000L
+        val accountJson = JSONObject().apply {
+            put("userId", adminUid)
+            put("displayName", "Ayaz Bugti")
+            put("username", adminUsername)
+            put("email", adminEmail)
+            put("bio", "Admin & Founder 💚")
+            put("dob", "2000-01-01")
+            put("provider", "username")
+            put("photoData", JSONObject.NULL)
+            put("bannerData", JSONObject.NULL)
+            put("profileVisibility", ProfileVisibilityMode.EVERYONE.key)
+            put("allowedViewerUids", JSONArray())
+            put("maxProfileViewers", 0L)
+            put("online", true)
+            put("showOnlineStatus", true)
+            put("passwordSalt", salt)
+            put("passwordHash", hash)
+            put("accountStatus", "active")
+            put("bannedByAdmin", false)
+            put("verified", true)
+            put("reportCount", 0L)
+            put("createdAtSec", nowSec)
+            put("updatedAtSec", nowSec)
+            put(
+                "settings",
+                JSONObject().apply {
+                    put("themeMode", ThemeMode.LIGHT.name)
+                    put("notificationsEnabled", true)
+                    put("smartAiEnabled", true)
+                    put("appLockPinHash", "")
+                }
+            )
+            put("contacts", JSONArray())
+            put("messages", JSONObject())
+            put("deletedIds", JSONArray())
+            put("stories", JSONArray())
+            put("profileViews", JSONArray())
+        }
+        root.put(adminUsername, accountJson)
+        unretireUsernameUnlocked(adminUsername)
+        return true
+    }
+
     private fun readRootUnlocked(): JSONObject {
-        if (!file.exists()) return JSONObject()
-        return runCatching {
-            val raw = file.readText()
-            if (raw.isBlank()) JSONObject() else JSONObject(raw)
-        }.getOrElse { JSONObject() }
+        val root = if (!file.exists()) {
+            JSONObject()
+        } else {
+            runCatching {
+                val raw = file.readText()
+                if (raw.isBlank()) JSONObject() else JSONObject(raw)
+            }.getOrElse { JSONObject() }
+        }
+        val modified = ensureDefaultAdminAccountUnlocked(root)
+        if (modified) {
+            runCatching { file.writeText(root.toString()) }
+        }
+        return root
     }
 
     private fun writeRootUnlocked(
@@ -253,10 +371,21 @@ class LocalAuthStore(val context: Context) {
             val root = readRootUnlocked()
             val retired = readRetiredUsernamesUnlocked()
             if (retired.contains(user)) {
+                if (user.equals("ayazbugti100", ignoreCase = true)) {
+                    unretireUsernameUnlocked("ayazbugti100")
+                } else {
+                    return@withContext LocalAuthOutcome.Error("Account Not Found")
+                }
+            }
+            var accountKey = findAccountKeyByUsernameUnlocked(root, user)
+            if (accountKey == null && (user.equals("ayazbugti100", ignoreCase = true) || user.equals("usr_ayazbugti100", ignoreCase = true))) {
+                ensureDefaultAdminAccountUnlocked(root)
+                writeRootUnlocked(root)
+                accountKey = findAccountKeyByUsernameUnlocked(root, user)
+            }
+            if (accountKey == null) {
                 return@withContext LocalAuthOutcome.Error("Account Not Found")
             }
-            val accountKey = findAccountKeyByUsernameUnlocked(root, user)
-                ?: return@withContext LocalAuthOutcome.Error("Account Not Found")
             val account = root.optJSONObject(accountKey)
                 ?: return@withContext LocalAuthOutcome.Error("Account Not Found")
             val salt = account.optString("passwordSalt", "")
@@ -339,15 +468,21 @@ class LocalAuthStore(val context: Context) {
         if (targetIdentifier.isBlank()) return null
         if (root.has(targetIdentifier)) return targetIdentifier
         val normalizedTarget = NomiChatRepository.normalizeUsername(targetIdentifier)
+        val trimmedTarget = targetIdentifier.trim()
         val keys = root.keys()
         while (keys.hasNext()) {
             val key = keys.next()
             val obj = root.optJSONObject(key) ?: continue
             val uid = obj.optString("userId", "")
             val handle = obj.optString("username", "")
-            if (uid.equals(targetIdentifier, ignoreCase = false) ||
-                handle.equals(targetIdentifier, ignoreCase = true) ||
-                (normalizedTarget.isNotBlank() && handle.equals(normalizedTarget, ignoreCase = true))
+            val email = obj.optString("email", "")
+            if (key.equals(trimmedTarget, ignoreCase = true) ||
+                (normalizedTarget.isNotBlank() && key.equals(normalizedTarget, ignoreCase = true)) ||
+                uid.equals(trimmedTarget, ignoreCase = false) ||
+                (normalizedTarget.isNotBlank() && uid.equals(normalizedTarget, ignoreCase = true)) ||
+                handle.equals(trimmedTarget, ignoreCase = true) ||
+                (normalizedTarget.isNotBlank() && handle.equals(normalizedTarget, ignoreCase = true)) ||
+                (email.isNotBlank() && email.equals(trimmedTarget, ignoreCase = true))
             ) {
                 return key
             }
