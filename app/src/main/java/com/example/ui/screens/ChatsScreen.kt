@@ -239,12 +239,11 @@ fun ChatsScreen(
                                         }
                                     }
                                 }
-                            } else {
-                                ProfileViewersHeaderIndicator(
-                                    summary = viewTrackerSummary,
-                                    onClick = onOpenViewersModal
-                                )
                             }
+                            ProfileViewersHeaderIndicator(
+                                summary = viewTrackerSummary,
+                                onClick = onOpenViewersModal
+                            )
                             IconButton(
                                 onClick = onToggleSearch,
                                 modifier = Modifier.testTag("search_toggle_button")

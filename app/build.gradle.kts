@@ -22,11 +22,7 @@ android {
     val wsUrlProp = providers.gradleProperty("WEBSOCKET_URL")
       .orElse(providers.environmentVariable("WEBSOCKET_URL"))
       .orElse("")
-    val geminiKeyProp = providers.gradleProperty("GEMINI_API_KEY")
-      .orElse(providers.environmentVariable("GEMINI_API_KEY"))
-      .orElse("")
     buildConfigField("String", "WEBSOCKET_URL", "\"${wsUrlProp.get().replace("\"", "\\\"")}\"")
-    buildConfigField("String", "GEMINI_API_KEY", "\"${geminiKeyProp.get().replace("\"", "\\\"")}\"")
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
@@ -135,6 +131,9 @@ dependencies {
   implementation(platform(libs.firebase.bom))
   implementation(libs.firebase.auth)
   implementation(libs.firebase.firestore)
+  implementation(libs.firebase.ai)
+  implementation(libs.firebase.appcheck.recaptcha)
+  debugImplementation(libs.firebase.appcheck.debug)
   implementation(libs.zxing.core)
   // implementation(libs.mlkit.barcode)
   implementation(libs.kotlinx.coroutines.android)

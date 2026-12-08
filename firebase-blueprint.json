@@ -2,7 +2,7 @@
   "entities": {
     "PublicHandle": {
       "title": "Public Handle Directory Entry",
-      "description": "Maps a normalized @username handle to the user's Firebase Auth UID and public avatar/display name without exposing email, phone, or DOB.",
+      "description": "Maps a normalized @username handle to the user's Firebase Auth UID and public profile metadata without exposing email, phone, or DOB.",
       "type": "object",
       "properties": {
         "authUid": { "type": "string" },
@@ -10,10 +10,93 @@
         "handle": { "type": "string" },
         "displayName": { "type": "string" },
         "photoData": { "type": "string" },
+        "bannerData": { "type": "string" },
+        "bio": { "type": "string" },
+        "online": { "type": "boolean" },
+        "showOnlineStatus": { "type": "boolean" },
+        "verified": { "type": "boolean" },
+        "accountStatus": { "type": "string", "enum": ["active", "banned"] },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["authUid", "userId", "handle", "displayName", "photoData", "createdAt", "updatedAt"]
+      "required": [
+        "authUid",
+        "userId",
+        "handle",
+        "displayName",
+        "photoData",
+        "bannerData",
+        "bio",
+        "online",
+        "showOnlineStatus",
+        "verified",
+        "accountStatus",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserAccount": {
+      "title": "Private User Account Profile & Preferences",
+      "description": "Owner-private user profile, privacy settings, and app preferences persisted per Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "displayName": { "type": "string" },
+        "username": { "type": "string" },
+        "email": { "type": "string" },
+        "bio": { "type": "string" },
+        "dob": { "type": "string" },
+        "provider": { "type": "string" },
+        "photoData": { "type": "string" },
+        "bannerData": { "type": "string" },
+        "profileVisibility": { "type": "string", "enum": ["everyone", "selected", "nobody"] },
+        "allowedViewerUids": { "type": "array", "items": { "type": "string" } },
+        "maxProfileViewers": { "type": "integer" },
+        "online": { "type": "boolean" },
+        "showOnlineStatus": { "type": "boolean" },
+        "verified": { "type": "boolean" },
+        "accountStatus": { "type": "string", "enum": ["active", "banned"] },
+        "themeMode": { "type": "string" },
+        "notificationsEnabled": { "type": "boolean" },
+        "smartAiEnabled": { "type": "boolean" },
+        "appLockPinHash": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "displayName", "username", "updatedAt"]
+    },
+    "UserContactThread": {
+      "title": "User Contact & Chat Thread Metadata",
+      "description": "Owner-scoped contact entry and per-chat state (pin, lock, block, archive, mute, theme, disappearing timer).",
+      "type": "object",
+      "properties": {
+        "contactId": { "type": "string" },
+        "userId": { "type": "string" },
+        "peerUid": { "type": "string" },
+        "username": { "type": "string" },
+        "name": { "type": "string" },
+        "phone": { "type": "string" },
+        "threadType": { "type": "string" },
+        "bio": { "type": "string" },
+        "photoData": { "type": "string" },
+        "pinned": { "type": "boolean" },
+        "locked": { "type": "boolean" },
+        "blocked": { "type": "boolean" },
+        "archived": { "type": "boolean" },
+        "muted": { "type": "boolean" },
+        "disappearingSeconds": { "type": "integer" },
+        "chatTheme": { "type": "string" },
+        "customRenamed": { "type": "boolean" },
+        "isRegisteredPeer": { "type": "boolean" },
+        "unreadCount": { "type": "integer" },
+        "lastMessageText": { "type": "string" },
+        "lastMessageFromMe": { "type": "boolean" },
+        "lastMessageTimeLabel": { "type": "string" },
+        "lastMessageReceiptStatus": { "type": "string", "enum": ["sent", "delivered", "read"] },
+        "lastMessageId": { "type": "string" },
+        "updatedAtMs": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["contactId", "userId", "name", "updatedAtMs", "updatedAt"]
     },
     "ProfileChatView": {
       "title": "Profile & Chat View Event Record",
@@ -51,6 +134,115 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "ChatConversation": {
+      "title": "Direct Message Conversation Summary",
+      "description": "Two-participant conversation metadata keyed by sorted participant UIDs.",
+      "type": "object",
+      "properties": {
+        "chatId": { "type": "string" },
+        "participantUids": { "type": "array", "items": { "type": "string" } },
+        "lastMessageText": { "type": "string" },
+        "lastSenderUid": { "type": "string" },
+        "lastSenderHandle": { "type": "string" },
+        "lastSenderName": { "type": "string" },
+        "lastMessageId": { "type": "string" },
+        "lastMessageTimeLabel": { "type": "string" },
+        "lastActivityMs": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "chatId",
+        "participantUids",
+        "lastSenderUid",
+        "lastMessageId",
+        "lastActivityMs",
+        "updatedAt"
+      ]
+    },
+    "ChatMessageDoc": {
+      "title": "Real-Time Chat Message Document",
+      "description": "Individual message inside a direct conversation with denormalized participantUids, receipt status, and one-seen state.",
+      "type": "object",
+      "properties": {
+        "senderUid": { "type": "string" },
+        "recipientUid": { "type": "string" },
+        "participantUids": { "type": "array", "items": { "type": "string" } },
+        "senderUsername": { "type": "string" },
+        "senderDisplayName": { "type": "string" },
+        "senderPhotoData": { "type": "string" },
+        "senderContactId": { "type": "string" },
+        "text": { "type": "string" },
+        "messageType": { "type": "string" },
+        "mediaData": { "type": "string" },
+        "durationSec": { "type": "integer" },
+        "timeLabel": { "type": "string" },
+        "receiptStatus": { "type": "string", "enum": ["sent", "delivered", "read"] },
+        "isOneSeen": { "type": "boolean" },
+        "isOpened": { "type": "boolean" },
+        "aiGenerated": { "type": "boolean" },
+        "replyToText": { "type": "string" },
+        "replyToSender": { "type": "string" },
+        "replyToMessageId": { "type": "string" },
+        "createdAtMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "senderUid",
+        "recipientUid",
+        "participantUids",
+        "text",
+        "messageType",
+        "receiptStatus",
+        "isOneSeen",
+        "isOpened",
+        "createdAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "StoryDoc": {
+      "title": "Global User Story Document",
+      "description": "Synced 24-hour story post with viewer/like engagement arrays.",
+      "type": "object",
+      "properties": {
+        "authorUid": { "type": "string" },
+        "userId": { "type": "string" },
+        "authorName": { "type": "string" },
+        "authorUsername": { "type": "string" },
+        "authorPhotoData": { "type": "string" },
+        "mediaData": { "type": "string" },
+        "mediaType": { "type": "string" },
+        "caption": { "type": "string" },
+        "storyFont": { "type": "string" },
+        "musicTag": { "type": "string" },
+        "overlayText": { "type": "string" },
+        "overlayColorHex": { "type": "integer" },
+        "overlayYFraction": { "type": "number" },
+        "stickersJson": { "type": "string" },
+        "drawingJson": { "type": "string" },
+        "cropMode": { "type": "string" },
+        "rotationDegrees": { "type": "integer" },
+        "viewedByUids": { "type": "array", "items": { "type": "string" } },
+        "likedByUids": { "type": "array", "items": { "type": "string" } },
+        "createdAtMs": { "type": "integer" },
+        "expiresAtMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "authorUid",
+        "userId",
+        "authorName",
+        "authorUsername",
+        "mediaData",
+        "mediaType",
+        "createdAtMs",
+        "expiresAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "auth": {
@@ -61,9 +253,29 @@
       "schema": { "$ref": "#/entities/PublicHandle" },
       "description": "Single-document handle lookup to resolve @username -> authUid. Listing is disabled to prevent scraping."
     },
+    "/users/{ownerUid}": {
+      "schema": { "$ref": "#/entities/UserAccount" },
+      "description": "Owner-private profile, privacy configuration, and app preferences."
+    },
+    "/users/{ownerUid}/contacts/{contactId}": {
+      "schema": { "$ref": "#/entities/UserContactThread" },
+      "description": "Owner-private contact and per-chat metadata synced across user devices."
+    },
     "/users/{ownerUid}/profile_chat_views/{viewerUid}": {
       "schema": { "$ref": "#/entities/ProfileChatView" },
       "description": "Per-owner profile picture and chat open viewer events keyed by viewer Firebase Auth UID."
+    },
+    "/chats/{chatId}": {
+      "schema": { "$ref": "#/entities/ChatConversation" },
+      "description": "Participant-restricted conversation summary document."
+    },
+    "/chats/{chatId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessageDoc" },
+      "description": "Real-time messages inside a conversation with denormalized participantUids for safe list queries."
+    },
+    "/stories/{storyId}": {
+      "schema": { "$ref": "#/entities/StoryDoc" },
+      "description": "Global 24-hour user stories readable by signed-in users and writable only by the author or viewer engagement updates."
     }
   }
 }

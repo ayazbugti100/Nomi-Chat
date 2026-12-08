@@ -11,14 +11,98 @@ service cloud.firestore {
     }
 
     function isValidPublicHandle(data, handle) {
-      return data.keys().hasAll(['authUid', 'userId', 'handle', 'displayName', 'photoData', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['authUid', 'userId', 'handle', 'displayName', 'photoData', 'createdAt', 'updatedAt'])
+      return data.keys().hasAll([
+          'authUid', 'userId', 'handle', 'displayName', 'photoData',
+          'bannerData', 'bio', 'online', 'showOnlineStatus', 'verified',
+          'accountStatus', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'authUid', 'userId', 'handle', 'displayName', 'photoData',
+          'bannerData', 'bio', 'online', 'showOnlineStatus', 'verified',
+          'accountStatus', 'createdAt', 'updatedAt'
+        ])
         && data.authUid is string && data.authUid == request.auth.uid
         && data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128
         && data.handle is string && data.handle == handle && data.handle.size() >= 1 && data.handle.size() <= 60
         && data.displayName is string && data.displayName.size() <= 80
-        && data.photoData is string && data.photoData.size() <= 150000
+        && data.photoData is string && data.photoData.size() <= 350000
+        && data.bannerData is string && data.bannerData.size() <= 350000
+        && data.bio is string && data.bio.size() <= 250
+        && data.online is bool
+        && data.showOnlineStatus is bool
+        && data.verified is bool
+        && data.accountStatus is string && data.accountStatus in ['active', 'banned']
         && data.createdAt is timestamp && data.createdAt <= request.time
+        && data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidUserAccount(data, ownerUid) {
+      return data.keys().hasAll(['userId', 'displayName', 'username', 'updatedAt'])
+        && data.keys().hasOnly([
+          'userId', 'displayName', 'username', 'email', 'bio', 'dob', 'provider',
+          'photoData', 'bannerData', 'profileVisibility', 'allowedViewerUids',
+          'maxProfileViewers', 'online', 'showOnlineStatus', 'verified',
+          'accountStatus', 'themeMode', 'notificationsEnabled', 'smartAiEnabled',
+          'appLockPinHash', 'updatedAt'
+        ])
+        && data.userId is string && data.userId == ownerUid
+        && data.displayName is string && data.displayName.size() <= 80
+        && data.username is string && data.username.size() <= 60
+        && (!('email' in data) || (data.email is string && data.email.size() <= 120))
+        && (!('bio' in data) || (data.bio is string && data.bio.size() <= 250))
+        && (!('dob' in data) || (data.dob is string && data.dob.size() <= 24))
+        && (!('provider' in data) || (data.provider is string && data.provider.size() <= 32))
+        && (!('photoData' in data) || (data.photoData is string && data.photoData.size() <= 350000))
+        && (!('bannerData' in data) || (data.bannerData is string && data.bannerData.size() <= 350000))
+        && (!('profileVisibility' in data) || (data.profileVisibility is string && data.profileVisibility in ['everyone', 'selected', 'nobody']))
+        && (!('allowedViewerUids' in data) || (data.allowedViewerUids is list && data.allowedViewerUids.size() <= 200))
+        && (!('maxProfileViewers' in data) || (data.maxProfileViewers is int && data.maxProfileViewers >= 0))
+        && (!('online' in data) || data.online is bool)
+        && (!('showOnlineStatus' in data) || data.showOnlineStatus is bool)
+        && (!('verified' in data) || data.verified is bool)
+        && (!('accountStatus' in data) || (data.accountStatus is string && data.accountStatus in ['active', 'banned']))
+        && (!('themeMode' in data) || (data.themeMode is string && data.themeMode.size() <= 32))
+        && (!('notificationsEnabled' in data) || data.notificationsEnabled is bool)
+        && (!('smartAiEnabled' in data) || data.smartAiEnabled is bool)
+        && (!('appLockPinHash' in data) || (data.appLockPinHash is string && data.appLockPinHash.size() <= 128))
+        && data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidUserContact(data, ownerUid) {
+      return data.keys().hasAll(['contactId', 'userId', 'name', 'updatedAtMs', 'updatedAt'])
+        && data.keys().hasOnly([
+          'contactId', 'userId', 'peerUid', 'username', 'name', 'phone',
+          'threadType', 'bio', 'photoData', 'pinned', 'locked', 'blocked',
+          'archived', 'muted', 'disappearingSeconds', 'chatTheme',
+          'customRenamed', 'isRegisteredPeer', 'unreadCount', 'lastMessageText',
+          'lastMessageFromMe', 'lastMessageTimeLabel', 'lastMessageReceiptStatus',
+          'lastMessageId', 'updatedAtMs', 'updatedAt'
+        ])
+        && data.contactId is string && data.contactId.size() >= 1 && data.contactId.size() <= 128
+        && data.userId is string && data.userId == ownerUid
+        && data.name is string && data.name.size() <= 80
+        && (!('peerUid' in data) || (data.peerUid is string && data.peerUid.size() <= 128))
+        && (!('username' in data) || (data.username is string && data.username.size() <= 60))
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 60))
+        && (!('threadType' in data) || (data.threadType is string && data.threadType.size() <= 24))
+        && (!('bio' in data) || (data.bio is string && data.bio.size() <= 250))
+        && (!('photoData' in data) || (data.photoData is string && data.photoData.size() <= 350000))
+        && (!('pinned' in data) || data.pinned is bool)
+        && (!('locked' in data) || data.locked is bool)
+        && (!('blocked' in data) || data.blocked is bool)
+        && (!('archived' in data) || data.archived is bool)
+        && (!('muted' in data) || data.muted is bool)
+        && (!('disappearingSeconds' in data) || (data.disappearingSeconds is int && data.disappearingSeconds >= 0))
+        && (!('chatTheme' in data) || (data.chatTheme is string && data.chatTheme.size() <= 32))
+        && (!('customRenamed' in data) || data.customRenamed is bool)
+        && (!('isRegisteredPeer' in data) || data.isRegisteredPeer is bool)
+        && (!('unreadCount' in data) || (data.unreadCount is int && data.unreadCount >= 0))
+        && (!('lastMessageText' in data) || (data.lastMessageText is string && data.lastMessageText.size() <= 1000))
+        && (!('lastMessageFromMe' in data) || data.lastMessageFromMe is bool)
+        && (!('lastMessageTimeLabel' in data) || (data.lastMessageTimeLabel is string && data.lastMessageTimeLabel.size() <= 32))
+        && (!('lastMessageReceiptStatus' in data) || (data.lastMessageReceiptStatus is string && data.lastMessageReceiptStatus in ['sent', 'delivered', 'read']))
+        && (!('lastMessageId' in data) || (data.lastMessageId is string && data.lastMessageId.size() <= 128))
+        && data.updatedAtMs is int && data.updatedAtMs >= 0
         && data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
 
@@ -28,7 +112,7 @@ service cloud.firestore {
         && data.viewerAppUserId is string && data.viewerAppUserId.size() >= 1 && data.viewerAppUserId.size() <= 128
         && data.viewerName is string && data.viewerName.size() >= 1 && data.viewerName.size() <= 80
         && data.viewerUsername is string && data.viewerUsername.size() >= 1 && data.viewerUsername.size() <= 60
-        && data.viewerPhotoData is string && data.viewerPhotoData.size() <= 150000
+        && data.viewerPhotoData is string && data.viewerPhotoData.size() <= 350000
         && data.viewType is string && data.viewType in ['profile_picture', 'chat_open', 'both']
         && data.viewedProfilePicture is bool
         && data.openedChat is bool
@@ -79,6 +163,133 @@ service cloud.firestore {
         && newData.updatedAt is timestamp && newData.updatedAt <= request.time;
     }
 
+    function isValidChatSummary(data, chatId) {
+      return data.keys().hasAll([
+          'chatId', 'participantUids', 'lastSenderUid', 'lastMessageId',
+          'lastActivityMs', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'chatId', 'participantUids', 'lastMessageText', 'lastSenderUid',
+          'lastSenderHandle', 'lastSenderName', 'lastMessageId',
+          'lastMessageTimeLabel', 'lastActivityMs', 'updatedAt'
+        ])
+        && data.chatId is string && data.chatId == chatId && data.chatId.size() <= 260
+        && data.participantUids is list && data.participantUids.size() == 2
+        && request.auth.uid in data.participantUids
+        && data.lastSenderUid is string && data.lastSenderUid == request.auth.uid
+        && (!('lastMessageText' in data) || (data.lastMessageText is string && data.lastMessageText.size() <= 1000))
+        && (!('lastSenderHandle' in data) || (data.lastSenderHandle is string && data.lastSenderHandle.size() <= 60))
+        && (!('lastSenderName' in data) || (data.lastSenderName is string && data.lastSenderName.size() <= 80))
+        && data.lastMessageId is string && data.lastMessageId.size() >= 1 && data.lastMessageId.size() <= 128
+        && (!('lastMessageTimeLabel' in data) || (data.lastMessageTimeLabel is string && data.lastMessageTimeLabel.size() <= 32))
+        && data.lastActivityMs is int && data.lastActivityMs > 0
+        && data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidMessageCreate(data) {
+      return data.keys().hasAll([
+          'senderUid', 'recipientUid', 'participantUids', 'senderUsername',
+          'senderDisplayName', 'senderPhotoData', 'senderContactId', 'text',
+          'messageType', 'mediaData', 'durationSec', 'timeLabel',
+          'receiptStatus', 'isOneSeen', 'isOpened', 'aiGenerated',
+          'replyToText', 'replyToSender', 'replyToMessageId',
+          'createdAtMs', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'senderUid', 'recipientUid', 'participantUids', 'senderUsername',
+          'senderDisplayName', 'senderPhotoData', 'senderContactId', 'text',
+          'messageType', 'mediaData', 'durationSec', 'timeLabel',
+          'receiptStatus', 'isOneSeen', 'isOpened', 'aiGenerated',
+          'replyToText', 'replyToSender', 'replyToMessageId',
+          'createdAtMs', 'createdAt', 'updatedAt'
+        ])
+        && data.senderUid is string && data.senderUid == request.auth.uid
+        && data.recipientUid is string && data.recipientUid.size() >= 1 && data.recipientUid != request.auth.uid
+        && data.participantUids is list && data.participantUids.size() == 2
+        && data.senderUid in data.participantUids
+        && data.recipientUid in data.participantUids
+        && data.senderUsername is string && data.senderUsername.size() <= 60
+        && data.senderDisplayName is string && data.senderDisplayName.size() <= 80
+        && data.senderPhotoData is string && data.senderPhotoData.size() <= 150000
+        && data.senderContactId is string && data.senderContactId.size() <= 128
+        && data.text is string && data.text.size() <= 4000
+        && data.messageType is string && data.messageType in ['text', 'image', 'video', 'voice', 'audio', 'call', 'story_reply', 'gif']
+        && data.mediaData is string && data.mediaData.size() <= 750000
+        && data.durationSec is int && data.durationSec >= 0
+        && data.timeLabel is string && data.timeLabel.size() <= 32
+        && data.receiptStatus is string && data.receiptStatus == 'sent'
+        && data.isOneSeen is bool
+        && data.isOpened is bool && data.isOpened == false
+        && data.aiGenerated is bool
+        && data.replyToText is string && data.replyToText.size() <= 500
+        && data.replyToSender is string && data.replyToSender.size() <= 80
+        && data.replyToMessageId is string && data.replyToMessageId.size() <= 128
+        && data.createdAtMs is int && data.createdAtMs > 0
+        && data.createdAt is timestamp && data.createdAt <= request.time
+        && data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidMessageParticipantUpdate(newData, oldData) {
+      return newData.diff(oldData).affectedKeys().hasOnly(['receiptStatus', 'isOpened', 'updatedAt'])
+        && newData.senderUid == oldData.senderUid
+        && newData.recipientUid == oldData.recipientUid
+        && newData.participantUids == oldData.participantUids
+        && newData.createdAt == oldData.createdAt
+        && newData.receiptStatus is string && newData.receiptStatus in ['sent', 'delivered', 'read']
+        && newData.isOpened is bool
+        && (!oldData.isOpened || newData.isOpened)
+        && newData.updatedAt is timestamp && newData.updatedAt <= request.time;
+    }
+
+    function isValidStoryCreate(data) {
+      return data.keys().hasAll([
+          'authorUid', 'userId', 'authorName', 'authorUsername', 'authorPhotoData',
+          'mediaData', 'mediaType', 'caption', 'storyFont', 'musicTag',
+          'overlayText', 'overlayColorHex', 'overlayYFraction', 'stickersJson',
+          'drawingJson', 'cropMode', 'rotationDegrees', 'viewedByUids',
+          'likedByUids', 'createdAtMs', 'expiresAtMs', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'authorUid', 'userId', 'authorName', 'authorUsername', 'authorPhotoData',
+          'mediaData', 'mediaType', 'caption', 'storyFont', 'musicTag',
+          'overlayText', 'overlayColorHex', 'overlayYFraction', 'stickersJson',
+          'drawingJson', 'cropMode', 'rotationDegrees', 'viewedByUids',
+          'likedByUids', 'createdAtMs', 'expiresAtMs', 'createdAt', 'updatedAt'
+        ])
+        && data.authorUid is string && data.authorUid == request.auth.uid
+        && data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128
+        && data.authorName is string && data.authorName.size() <= 80
+        && data.authorUsername is string && data.authorUsername.size() <= 60
+        && data.authorPhotoData is string && data.authorPhotoData.size() <= 150000
+        && data.mediaData is string && data.mediaData.size() <= 750000
+        && data.mediaType is string && data.mediaType in ['image', 'video', 'audio']
+        && data.caption is string && data.caption.size() <= 200
+        && data.storyFont is string && data.storyFont.size() <= 40
+        && data.musicTag is string && data.musicTag.size() <= 120
+        && data.overlayText is string && data.overlayText.size() <= 200
+        && data.overlayColorHex is int
+        && data.overlayYFraction is number
+        && data.stickersJson is string && data.stickersJson.size() <= 15000
+        && data.drawingJson is string && data.drawingJson.size() <= 30000
+        && data.cropMode is string && data.cropMode.size() <= 24
+        && data.rotationDegrees is int
+        && data.viewedByUids is list && data.viewedByUids.size() <= 200
+        && data.likedByUids is list && data.likedByUids.size() <= 200
+        && data.createdAtMs is int && data.createdAtMs > 0
+        && data.expiresAtMs is int && data.expiresAtMs > data.createdAtMs
+        && data.createdAt is timestamp && data.createdAt <= request.time
+        && data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidStoryEngagementUpdate(newData, oldData) {
+      return newData.diff(oldData).affectedKeys().hasOnly(['viewedByUids', 'likedByUids', 'updatedAt'])
+        && newData.authorUid == oldData.authorUid
+        && newData.createdAt == oldData.createdAt
+        && newData.viewedByUids is list && newData.viewedByUids.size() <= 200
+        && newData.likedByUids is list && newData.likedByUids.size() <= 200
+        && newData.updatedAt is timestamp && newData.updatedAt <= request.time;
+    }
+
     match /public_handles/{handle} {
       allow get: if isSignedIn();
       allow list: if false;
@@ -90,24 +301,71 @@ service cloud.firestore {
       allow delete: if isSignedIn() && resource.data.authUid == request.auth.uid;
     }
 
-    match /users/{ownerUid}/profile_chat_views/{viewerUid} {
-      allow get: if isSignedIn() && (request.auth.uid == ownerUid || request.auth.uid == viewerUid);
-      allow list: if isOwner(ownerUid);
-      allow create: if isSignedIn()
-        && request.auth.uid == viewerUid
-        && viewerUid != ownerUid
-        && isValidProfileChatViewCreate(request.resource.data, ownerUid, viewerUid);
-      allow update: if isSignedIn() && (
-        (
-          request.auth.uid == viewerUid
-          && viewerUid != ownerUid
-          && isValidProfileChatViewViewerUpdate(request.resource.data, resource.data, ownerUid, viewerUid)
-        ) || (
-          request.auth.uid == ownerUid
-          && isValidProfileChatViewOwnerMarkSeen(request.resource.data, resource.data, ownerUid)
-        )
-      );
+    match /users/{ownerUid} {
+      allow get: if isOwner(ownerUid);
+      allow list: if false;
+      allow create, update: if isOwner(ownerUid) && isValidUserAccount(request.resource.data, ownerUid);
       allow delete: if isOwner(ownerUid);
+
+      match /contacts/{contactId} {
+        allow get, list: if isOwner(ownerUid);
+        allow create, update: if isOwner(ownerUid) && isValidUserContact(request.resource.data, ownerUid);
+        allow delete: if isOwner(ownerUid);
+      }
+
+      match /profile_chat_views/{viewerUid} {
+        allow get: if isSignedIn() && (request.auth.uid == ownerUid || request.auth.uid == viewerUid);
+        allow list: if isOwner(ownerUid);
+        allow create: if isSignedIn()
+          && request.auth.uid == viewerUid
+          && viewerUid != ownerUid
+          && isValidProfileChatViewCreate(request.resource.data, ownerUid, viewerUid);
+        allow update: if isSignedIn() && (
+          (
+            request.auth.uid == viewerUid
+            && viewerUid != ownerUid
+            && isValidProfileChatViewViewerUpdate(request.resource.data, resource.data, ownerUid, viewerUid)
+          ) || (
+            request.auth.uid == ownerUid
+            && isValidProfileChatViewOwnerMarkSeen(request.resource.data, resource.data, ownerUid)
+          )
+        );
+        allow delete: if isOwner(ownerUid);
+      }
+    }
+
+    match /chats/{chatId} {
+      allow get, list: if isSignedIn() && request.auth.uid in resource.data.participantUids;
+      allow create: if isSignedIn()
+        && request.auth.uid in request.resource.data.participantUids
+        && isValidChatSummary(request.resource.data, chatId);
+      allow update: if isSignedIn()
+        && request.auth.uid in resource.data.participantUids
+        && request.resource.data.participantUids == resource.data.participantUids
+        && isValidChatSummary(request.resource.data, chatId);
+      allow delete: if isSignedIn() && request.auth.uid in resource.data.participantUids;
+
+      match /messages/{messageId} {
+        allow get, list: if isSignedIn() && request.auth.uid in resource.data.participantUids;
+        allow create: if isSignedIn()
+          && request.auth.uid == request.resource.data.senderUid
+          && request.auth.uid in request.resource.data.participantUids
+          && isValidMessageCreate(request.resource.data);
+        allow update: if isSignedIn()
+          && request.auth.uid in resource.data.participantUids
+          && isValidMessageParticipantUpdate(request.resource.data, resource.data);
+        allow delete: if isSignedIn() && request.auth.uid in resource.data.participantUids;
+      }
+    }
+
+    match /stories/{storyId} {
+      allow get, list: if isSignedIn();
+      allow create: if isSignedIn()
+        && request.auth.uid == request.resource.data.authorUid
+        && isValidStoryCreate(request.resource.data);
+      allow update: if isSignedIn()
+        && isValidStoryEngagementUpdate(request.resource.data, resource.data);
+      allow delete: if isSignedIn() && resource.data.authorUid == request.auth.uid;
     }
 
     match /{document=**} {

@@ -54,6 +54,7 @@ import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Verified
+import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.QrCode
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -102,6 +103,7 @@ import com.example.data.model.ProfileVisibilityMode
 import com.example.data.model.StoryItem
 import com.example.data.model.ThemeMode
 import com.example.data.model.UserProfile
+import com.example.data.model.ViewTrackerSummary
 import com.example.data.network.NetworkStatus
 import com.example.data.websocket.WsConnectionState
 import com.example.ui.components.AvatarCircle
@@ -161,6 +163,8 @@ fun ProfileScreen(
     onOpenMyStory: (List<StoryItem>) -> Unit = {},
     onPostStoryClick: () -> Unit = {},
     onChangePhotoClick: (() -> Unit)? = null,
+    viewTrackerSummary: ViewTrackerSummary = ViewTrackerSummary(),
+    onOpenViewersModal: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var isSearchVisible by remember { mutableStateOf(false) }
@@ -583,6 +587,36 @@ fun ProfileScreen(
                                             .padding(vertical = 2.dp)
                                             .testTag("profile_header_username")
                                     )
+
+                                    Surface(
+                                        onClick = onOpenViewersModal,
+                                        shape = RoundedCornerShape(20.dp),
+                                        color = MaterialTheme.colorScheme.surfaceVariant,
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+                                        modifier = Modifier
+                                            .height(36.dp)
+                                            .testTag("profile_views_header_button")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Visibility,
+                                                contentDescription = stringResource(R.string.profile_views_pill_label),
+                                                tint = EmeraldDark,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                            Text(
+                                                text = "${viewTrackerSummary.viewers.size}",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.testTag("profile_views_counter_badge")
+                                            )
+                                        }
+                                    }
 
                                     IconButton(
                                         onClick = onOpenQrCode,

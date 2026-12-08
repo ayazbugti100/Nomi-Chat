@@ -2971,6 +2971,15 @@ class LocalAuthStore(val context: Context) {
         val allowedArr = obj.optJSONArray("allowedViewerUids") ?: JSONArray()
         val allowedList = List(allowedArr.length()) { idx -> allowedArr.optString(idx) }
             .filter { it.isNotBlank() }
+        val settingsObj = obj.optJSONObject("settings")
+        val themeModeStr = settingsObj?.optString("themeMode", "").orEmpty()
+        val notifPref = if (settingsObj != null && settingsObj.has("notificationsEnabled")) {
+            settingsObj.optBoolean("notificationsEnabled")
+        } else null
+        val smartAiPref = if (settingsObj != null && settingsObj.has("smartAiEnabled")) {
+            settingsObj.optBoolean("smartAiEnabled")
+        } else null
+        val pinHashStr = settingsObj?.optString("appLockPinHash", "").orEmpty()
         return UserProfile(
             id = obj.optString("userId", ""),
             userId = obj.optString("userId", ""),
@@ -2994,6 +3003,10 @@ class LocalAuthStore(val context: Context) {
             accountStatus = obj.optString("accountStatus", "active"),
             bannedByAdmin = obj.optBoolean("bannedByAdmin", false),
             reportCount = obj.optLong("reportCount", 0L),
+            themeMode = themeModeStr,
+            notificationsEnabled = notifPref,
+            smartAiEnabled = smartAiPref,
+            appLockPinHash = pinHashStr,
             createdAt = CloudTimestamp(createdSec, 0),
             updatedAt = CloudTimestamp(updatedSec, 0)
         )
@@ -3431,16 +3444,29 @@ class LocalAuthStore(val context: Context) {
         }
     }
 
-    private fun findExistingGoogleKeyUnlocked(root: JSONObject, uid: String, email: String): String? {
+    private fun findExistingGoogleKeyUnlocked(
+        root: JSONObject,
+        uid: String,
+        email: String,
+        legacyUid: String = ""
+    ): String? {
         val cleanUid = uid.trim()
+        val cleanLegacyUid = legacyUid.trim()
         val cleanEmail = email.trim()
         var existingKey: String? = if (cleanUid.isNotBlank()) findAccountKeyByUsernameUnlocked(root, cleanUid) else null
-        if (existingKey == null && cleanEmail.isNotBlank()) {
+        if (existingKey == null && cleanLegacyUid.isNotBlank()) {
+            existingKey = findAccountKeyByUsernameUnlocked(root, cleanLegacyUid)
+        }
+        if (existingKey == null && (cleanEmail.isNotBlank() || cleanLegacyUid.isNotBlank() || cleanUid.isNotBlank())) {
             val keys = root.keys()
             while (keys.hasNext()) {
                 val k = keys.next()
                 val obj = root.optJSONObject(k) ?: continue
-                if (obj.optString("email", "").equals(cleanEmail, ignoreCase = true)) {
+                val storedLegacy = obj.optString("legacyUserId", "")
+                if ((cleanEmail.isNotBlank() && obj.optString("email", "").equals(cleanEmail, ignoreCase = true)) ||
+                    (cleanLegacyUid.isNotBlank() && storedLegacy == cleanLegacyUid) ||
+                    (cleanUid.isNotBlank() && storedLegacy == cleanUid)
+                ) {
                     existingKey = k
                     break
                 }
@@ -3455,7 +3481,8 @@ class LocalAuthStore(val context: Context) {
         fallbackName: String,
         email: String,
         emailVerified: Boolean,
-        fallbackDob: String = "2000-01-01"
+        fallbackDob: String = "2000-01-01",
+        canonicalUid: String = ""
     ): NomiChatRepository.UsernameAuthResult {
         val acc = root.optJSONObject(existingKey)!!
         val status = acc.optString("accountStatus", "active")
@@ -3463,9 +3490,19 @@ class LocalAuthStore(val context: Context) {
         val resolvedHandle = acc.optString("username", existingKey).ifBlank { existingKey }
         val resolvedName = acc.optString("displayName", fallbackName).ifBlank { fallbackName }
         val photo = if (acc.isNull("photoData")) null else acc.optString("photoData").takeIf { it.isNotBlank() }
+        val currentUserId = acc.optString("userId", existingKey).ifBlank { existingKey }
+        val effectiveUserId = if (canonicalUid.isNotBlank() && !canonicalUid.startsWith("gusr_")) {
+            if (currentUserId.isNotBlank() && currentUserId != canonicalUid) {
+                acc.put("legacyUserId", currentUserId)
+            }
+            acc.put("userId", canonicalUid)
+            canonicalUid
+        } else {
+            currentUserId
+        }
         if (status == "banned" || bannedByAdmin) {
             return NomiChatRepository.UsernameAuthResult.Banned(
-                userId = acc.optString("userId", existingKey),
+                userId = effectiveUserId,
                 username = resolvedHandle,
                 displayName = resolvedName,
                 photoData = photo
@@ -3483,7 +3520,7 @@ class LocalAuthStore(val context: Context) {
         writeRootUnlocked(root)
         val resolvedEmail = acc.optString("email", cleanEmail).ifBlank { cleanEmail }
         return NomiChatRepository.UsernameAuthResult.Success(
-            userId = acc.optString("userId", existingKey),
+            userId = effectiveUserId,
             username = resolvedHandle,
             displayName = resolvedName,
             dob = acc.optString("dob", fallbackDob).ifBlank { fallbackDob },
@@ -3495,11 +3532,12 @@ class LocalAuthStore(val context: Context) {
 
     suspend fun findExistingGoogleAccount(
         uid: String,
-        email: String
+        email: String,
+        legacyUid: String = ""
     ): UserProfile? = withContext(Dispatchers.IO) {
         mutex.withLock {
             val root = readRootUnlocked()
-            val existingKey = findExistingGoogleKeyUnlocked(root, uid, email) ?: return@withLock null
+            val existingKey = findExistingGoogleKeyUnlocked(root, uid, email, legacyUid) ?: return@withLock null
             val obj = root.optJSONObject(existingKey) ?: return@withLock null
             jsonToUserProfile(obj)
         }
@@ -3509,7 +3547,8 @@ class LocalAuthStore(val context: Context) {
         uid: String,
         displayName: String,
         email: String,
-        emailVerified: Boolean
+        emailVerified: Boolean,
+        legacyUid: String = ""
     ): NomiChatRepository.UsernameAuthResult? = withContext(Dispatchers.IO) {
         val cleanEmail = email.trim()
         val cleanName = displayName.trim().ifBlank {
@@ -3517,13 +3556,14 @@ class LocalAuthStore(val context: Context) {
         }.take(60)
         mutex.withLock {
             val root = readRootUnlocked()
-            val existingKey = findExistingGoogleKeyUnlocked(root, uid, cleanEmail) ?: return@withLock null
+            val existingKey = findExistingGoogleKeyUnlocked(root, uid, cleanEmail, legacyUid) ?: return@withLock null
             buildExistingGoogleAuthResultUnlocked(
                 root = root,
                 existingKey = existingKey,
                 fallbackName = cleanName,
                 email = cleanEmail,
-                emailVerified = emailVerified
+                emailVerified = emailVerified,
+                canonicalUid = uid.trim()
             )
         }
     }
@@ -3534,7 +3574,8 @@ class LocalAuthStore(val context: Context) {
         email: String,
         emailVerified: Boolean,
         preferredUsername: String = "",
-        preferredDob: String = "2000-01-01"
+        preferredDob: String = "2000-01-01",
+        legacyUid: String = ""
     ): NomiChatRepository.UsernameAuthResult = withContext(Dispatchers.IO) {
         val cleanUid = uid.trim().ifBlank { "google_${UUID.randomUUID().toString().take(12)}" }
         val cleanEmail = email.trim()
@@ -3545,7 +3586,7 @@ class LocalAuthStore(val context: Context) {
 
         mutex.withLock {
             val root = readRootUnlocked()
-            val existingKey = findExistingGoogleKeyUnlocked(root, cleanUid, cleanEmail)
+            val existingKey = findExistingGoogleKeyUnlocked(root, cleanUid, cleanEmail, legacyUid)
             if (existingKey != null) {
                 return@withContext buildExistingGoogleAuthResultUnlocked(
                     root = root,
@@ -3553,7 +3594,8 @@ class LocalAuthStore(val context: Context) {
                     fallbackName = cleanName,
                     email = cleanEmail,
                     emailVerified = emailVerified,
-                    fallbackDob = cleanDob
+                    fallbackDob = cleanDob,
+                    canonicalUid = cleanUid
                 )
             }
 
@@ -3569,6 +3611,9 @@ class LocalAuthStore(val context: Context) {
             val nowSec = System.currentTimeMillis() / 1000L
             val accountJson = JSONObject().apply {
                 put("userId", cleanUid)
+                if (legacyUid.isNotBlank() && legacyUid != cleanUid) {
+                    put("legacyUserId", legacyUid)
+                }
                 put("displayName", cleanName)
                 put("username", candidateHandle)
                 put("email", cleanEmail)
@@ -3622,20 +3667,23 @@ class LocalAuthStore(val context: Context) {
         email: String,
         emailVerified: Boolean,
         preferredUsername: String = "",
-        preferredDob: String = "2000-01-01"
+        preferredDob: String = "2000-01-01",
+        legacyUid: String = ""
     ): NomiChatRepository.UsernameAuthResult {
         return signInExistingGoogleAccount(
             uid = uid,
             displayName = displayName,
             email = email,
-            emailVerified = emailVerified
+            emailVerified = emailVerified,
+            legacyUid = legacyUid
         ) ?: registerNewGoogleAccount(
             uid = uid,
             displayName = displayName,
             email = email,
             emailVerified = emailVerified,
             preferredUsername = preferredUsername,
-            preferredDob = preferredDob
+            preferredDob = preferredDob,
+            legacyUid = legacyUid
         )
     }
 
@@ -5821,6 +5869,402 @@ class LocalAuthStore(val context: Context) {
             }
         }
         markProfileViewsSeen(ownerKey, ids)
+    }
+
+    suspend fun restoreOrMergeCloudUserProfile(
+        uid: String,
+        displayName: String,
+        username: String,
+        email: String,
+        bio: String,
+        dob: String,
+        photoData: String?,
+        bannerData: String?,
+        profileVisibility: String,
+        allowedViewerUids: List<String>,
+        maxProfileViewers: Long,
+        online: Boolean,
+        showOnlineStatus: Boolean,
+        verified: Boolean,
+        accountStatus: String,
+        themeMode: String,
+        notificationsEnabled: Boolean?,
+        smartAiEnabled: Boolean?,
+        appLockPinHash: String
+    ): NomiChatRepository.UsernameAuthResult = withContext(Dispatchers.IO) {
+        val cleanUid = uid.trim()
+        val cleanHandle = NomiChatRepository.normalizeUsername(username).take(40)
+            .ifBlank { NomiChatRepository.normalizeUsername(email.substringBefore('@')).ifBlank { "user_${cleanUid.takeLast(5)}" } }
+        val cleanName = displayName.trim().ifBlank { cleanHandle }.take(60)
+        val cleanDob = dob.trim().ifBlank { "2000-01-01" }.take(20)
+        mutex.withLock {
+            val root = readRootUnlocked()
+            val existingKey = findExistingGoogleKeyUnlocked(root, cleanUid, email)
+                ?: findAccountKeyByUsernameUnlocked(root, cleanHandle)
+            val targetKey = existingKey ?: cleanUid
+            val acc = root.optJSONObject(targetKey) ?: JSONObject().apply {
+                put("userId", cleanUid)
+                put("contacts", JSONArray())
+                put("messages", JSONObject())
+                put("deletedIds", JSONArray())
+                put("stories", JSONArray())
+                put("createdAtSec", System.currentTimeMillis() / 1000L)
+            }
+            acc.put("userId", cleanUid)
+            acc.put("displayName", cleanName)
+            acc.put("username", cleanHandle)
+            if (email.isNotBlank()) acc.put("email", email.trim())
+            if (bio.isNotBlank()) acc.put("bio", bio.take(200))
+            acc.put("dob", cleanDob)
+            acc.put("provider", "google")
+            if (!photoData.isNullOrBlank()) acc.put("photoData", photoData)
+            if (!bannerData.isNullOrBlank()) acc.put("bannerData", bannerData)
+            if (profileVisibility.isNotBlank()) acc.put("profileVisibility", ProfileVisibilityMode.fromKey(profileVisibility).key)
+            if (allowedViewerUids.isNotEmpty()) acc.put("allowedViewerUids", JSONArray(allowedViewerUids))
+            acc.put("maxProfileViewers", maxProfileViewers.coerceAtLeast(0L))
+            acc.put("online", online && showOnlineStatus)
+            acc.put("showOnlineStatus", showOnlineStatus)
+            acc.put("verified", verified || isAdminEmail(email))
+            if (accountStatus.isNotBlank()) acc.put("accountStatus", accountStatus)
+            acc.put("updatedAtSec", System.currentTimeMillis() / 1000L)
+            val settingsObj = acc.optJSONObject("settings") ?: JSONObject()
+            if (themeMode.isNotBlank()) settingsObj.put("themeMode", themeMode)
+            notificationsEnabled?.let { settingsObj.put("notificationsEnabled", it) }
+            smartAiEnabled?.let { settingsObj.put("smartAiEnabled", it) }
+            if (appLockPinHash.isNotBlank()) settingsObj.put("appLockPinHash", appLockPinHash)
+            acc.put("settings", settingsObj)
+            root.put(targetKey, acc)
+            writeRootUnlocked(root)
+
+            val isBanned = acc.optString("accountStatus", "active") == "banned" || acc.optBoolean("bannedByAdmin", false)
+            if (isBanned) {
+                NomiChatRepository.UsernameAuthResult.Banned(
+                    userId = cleanUid,
+                    username = cleanHandle,
+                    displayName = cleanName,
+                    photoData = photoData?.takeIf { it.isNotBlank() }
+                )
+            } else {
+                NomiChatRepository.UsernameAuthResult.Success(
+                    userId = cleanUid,
+                    username = cleanHandle,
+                    displayName = cleanName,
+                    dob = cleanDob,
+                    email = email.trim(),
+                    emailVerified = verified || isAdminEmail(email),
+                    isNewUser = false
+                )
+            }
+        }
+    }
+
+    suspend fun upsertCloudContactThread(
+        ownerKey: String,
+        thread: ChatThread
+    ) = withContext(Dispatchers.IO) {
+        if (ownerKey.isBlank() || thread.id.isBlank()) return@withContext
+        mutex.withLock {
+            val root = readRootUnlocked()
+            val resolvedKey = findAccountKeyByUsernameUnlocked(root, ownerKey) ?: return@withLock
+            val acc = root.optJSONObject(resolvedKey) ?: return@withLock
+            val deletedArr = acc.optJSONArray("deletedIds") ?: JSONArray()
+            for (i in 0 until deletedArr.length()) {
+                if (deletedArr.optString(i) == thread.id) return@withLock
+            }
+            val contacts = acc.optJSONArray("contacts") ?: JSONArray()
+            var existingObj: JSONObject? = null
+            for (i in 0 until contacts.length()) {
+                val c = contacts.optJSONObject(i) ?: continue
+                val sameId = c.optString("id") == thread.id
+                val samePeer = thread.peerUid.isNotBlank() && c.optString("peerUid") == thread.peerUid
+                val sameHandle = thread.username.isNotBlank() && c.optString("username").equals(thread.username, ignoreCase = true)
+                if (sameId || (thread.threadType == "chat" && (samePeer || sameHandle))) {
+                    existingObj = c
+                    break
+                }
+            }
+            if (existingObj == null) {
+                val obj = JSONObject().apply {
+                    put("id", thread.id)
+                    put("userId", resolvedKey)
+                    put("name", thread.name.ifBlank { thread.username }.ifBlank { "Neon User" })
+                    put("username", thread.username)
+                    put("phone", thread.phone.ifBlank { if (thread.username.isNotBlank()) "@${thread.username}" else "" })
+                    put("threadType", thread.threadType.ifBlank { "chat" })
+                    put("bio", thread.bio)
+                    if (!thread.photoData.isNullOrBlank()) put("photoData", thread.photoData) else put("photoData", JSONObject.NULL)
+                    if (!thread.bannerData.isNullOrBlank()) put("bannerData", thread.bannerData) else put("bannerData", JSONObject.NULL)
+                    put("online", thread.online)
+                    put("typing", false)
+                    put("unreadCount", thread.unreadCount)
+                    put("lastMessageText", thread.lastMessageText)
+                    put("lastMessageFromMe", thread.lastMessageFromMe)
+                    put("lastMessageTimeLabel", thread.lastMessageTimeLabel)
+                    put("lastMessageReceiptStatus", thread.lastMessageReceiptStatus)
+                    put("lastMessageId", thread.lastMessageId)
+                    put("pinned", thread.pinned)
+                    put("locked", thread.locked)
+                    put("blocked", thread.blocked)
+                    put("archived", thread.archived)
+                    put("muted", thread.muted)
+                    put("disappearingSeconds", thread.disappearingSeconds)
+                    put("chatTheme", thread.chatTheme.ifBlank { "classic" })
+                    put("customRenamed", thread.customRenamed)
+                    put("peerUid", thread.peerUid)
+                    put("isRegisteredPeer", thread.isRegisteredPeer)
+                    put("verified", thread.verified)
+                    put("accountStatus", thread.accountStatus.ifBlank { "active" })
+                    put("createdAtSec", thread.createdAt?.seconds ?: (System.currentTimeMillis() / 1000L))
+                    put("updatedAtSec", thread.updatedAt?.seconds ?: (System.currentTimeMillis() / 1000L))
+                }
+                contacts.put(obj)
+            } else {
+                existingObj.put("pinned", thread.pinned)
+                existingObj.put("locked", thread.locked)
+                existingObj.put("blocked", thread.blocked)
+                existingObj.put("archived", thread.archived)
+                existingObj.put("muted", thread.muted)
+                existingObj.put("disappearingSeconds", thread.disappearingSeconds)
+                existingObj.put("chatTheme", thread.chatTheme.ifBlank { "classic" })
+                if (thread.customRenamed && thread.name.isNotBlank()) {
+                    existingObj.put("name", thread.name)
+                    existingObj.put("customRenamed", true)
+                }
+                if (thread.peerUid.isNotBlank()) existingObj.put("peerUid", thread.peerUid)
+                if (thread.username.isNotBlank()) existingObj.put("username", thread.username)
+            }
+            acc.put("contacts", contacts)
+            root.put(resolvedKey, acc)
+            writeRootUnlocked(
+                root = root,
+                notifyProfile = false,
+                notifyContacts = true,
+                notifyMessages = false,
+                notifyStories = false
+            )
+        }
+    }
+
+    suspend fun applySyncedCloudMessage(
+        ownerKey: String,
+        cloudDocId: String,
+        isFromMe: Boolean,
+        peerUid: String,
+        peerUsername: String,
+        peerDisplayName: String,
+        peerPhotoData: String?,
+        text: String,
+        messageType: String,
+        mediaData: String?,
+        durationSec: Long,
+        timeLabel: String,
+        createdAtMs: Long,
+        receiptStatus: String,
+        isOneSeen: Boolean,
+        isOpened: Boolean,
+        aiGenerated: Boolean,
+        replyToText: String?,
+        replyToSender: String?,
+        replyToMessageId: String?,
+        markReadIfContactId: String? = null
+    ): String? = withContext(Dispatchers.IO) {
+        if (ownerKey.isBlank() || cloudDocId.isBlank()) return@withContext null
+        val nowSec = (createdAtMs / 1000L).coerceAtLeast(1L)
+        mutex.withLock {
+            val root = readRootUnlocked()
+            val resolvedKey = findAccountKeyByUsernameUnlocked(root, ownerKey) ?: return@withLock null
+            val acc = root.optJSONObject(resolvedKey) ?: return@withLock null
+            if (readDeletedMessageIdsSetUnlocked(acc).contains(cloudDocId)) {
+                return@withLock null
+            }
+
+            consolidateDuplicateChatThreadsUnlocked(root, resolvedKey, acc)
+            val contacts = acc.optJSONArray("contacts") ?: JSONArray()
+            val msgsObj = acc.optJSONObject("messages") ?: JSONObject()
+
+            val cleanPeerHandle = NomiChatRepository.normalizeUsername(peerUsername)
+            var matchedContact: JSONObject? = null
+            var targetCid = ""
+            for (i in 0 until contacts.length()) {
+                val c = contacts.optJSONObject(i) ?: continue
+                if (c.optString("threadType", "chat") != "chat") continue
+                val cPeer = c.optString("peerUid", "")
+                val cHandle = NomiChatRepository.normalizeUsername(c.optString("username", ""))
+                if ((peerUid.isNotBlank() && cPeer == peerUid) ||
+                    (cleanPeerHandle.isNotBlank() && cHandle == cleanPeerHandle)
+                ) {
+                    matchedContact = c
+                    targetCid = c.optString("id")
+                    break
+                }
+            }
+
+            if (matchedContact == null) {
+                targetCid = "c_${UUID.randomUUID().toString().take(8)}"
+                val fallbackHandle = cleanPeerHandle.ifBlank { peerUid }
+                val newContact = JSONObject().apply {
+                    put("id", targetCid)
+                    put("userId", resolvedKey)
+                    put("name", peerDisplayName.ifBlank { fallbackHandle }.ifBlank { "Neon User" })
+                    put("username", fallbackHandle)
+                    put("phone", if (fallbackHandle.isNotBlank()) "@$fallbackHandle" else "")
+                    put("threadType", "chat")
+                    put("bio", "")
+                    if (!peerPhotoData.isNullOrBlank()) put("photoData", peerPhotoData) else put("photoData", JSONObject.NULL)
+                    put("bannerData", JSONObject.NULL)
+                    put("online", false)
+                    put("typing", false)
+                    put("unreadCount", 0L)
+                    put("lastMessageText", text.take(1000))
+                    put("lastMessageFromMe", isFromMe)
+                    put("lastMessageTimeLabel", timeLabel)
+                    put("lastMessageReceiptStatus", receiptStatus)
+                    put("lastMessageId", cloudDocId)
+                    put("hasCallHistory", messageType == "call")
+                    put("lastCallDirection", if (messageType == "call") { if (isFromMe) "outgoing" else "incoming" } else "")
+                    put("lastCallTimeLabel", if (messageType == "call") timeLabel else "")
+                    put("lastCallAtSec", if (messageType == "call") nowSec else 0L)
+                    put("pinned", false)
+                    put("locked", false)
+                    put("blocked", false)
+                    put("archived", false)
+                    put("muted", false)
+                    put("disappearingSeconds", 0L)
+                    put("chatTheme", "classic")
+                    put("peerUid", peerUid)
+                    put("isRegisteredPeer", true)
+                    put("accountStatus", "active")
+                    put("reportCount", 0L)
+                    put("reportedBy", JSONArray())
+                    put("createdAtSec", nowSec)
+                    put("updatedAtSec", nowSec)
+                }
+                contacts.put(newContact)
+                matchedContact = newContact
+            }
+
+            if (matchedContact.optBoolean("blocked", false)) {
+                return@withLock targetCid
+            }
+
+            val msgArr = msgsObj.optJSONArray(targetCid) ?: JSONArray()
+            var existingMsg: JSONObject? = null
+            for (i in 0 until msgArr.length()) {
+                val m = msgArr.optJSONObject(i) ?: continue
+                if (m.optString("id") == cloudDocId || m.optString("senderMessageId") == cloudDocId) {
+                    existingMsg = m
+                    break
+                }
+            }
+
+            if (existingMsg != null) {
+                var modified = false
+                val existingRank = receiptStatusRank(existingMsg.optString("receiptStatus", MessageReceiptStatus.SENT.key))
+                val incomingRank = receiptStatusRank(receiptStatus)
+                if (incomingRank > existingRank) {
+                    existingMsg.put("receiptStatus", receiptStatus)
+                    modified = true
+                }
+                if (isOpened && !existingMsg.optBoolean("isOpened", false)) {
+                    existingMsg.put("isOpened", true)
+                    existingMsg.put("opened", true)
+                    modified = true
+                }
+                if (modified) {
+                    refreshContactPreviewFromMessagesUnlocked(acc, targetCid)
+                    acc.put("messages", msgsObj)
+                    acc.put("contacts", contacts)
+                    root.put(resolvedKey, acc)
+                    writeRootUnlocked(
+                        root = root,
+                        notifyProfile = false,
+                        notifyContacts = true,
+                        notifyMessages = true,
+                        notifyStories = false
+                    )
+                }
+                return@withLock targetCid
+            }
+
+            val isActiveOpen = !markReadIfContactId.isNullOrBlank() &&
+                (markReadIfContactId == targetCid || resolveContactIdUnlocked(acc, markReadIfContactId) == targetCid)
+            val resolvedReceipt = if (!isFromMe && isActiveOpen) {
+                MessageReceiptStatus.READ.key
+            } else {
+                receiptStatus
+            }
+
+            val msgJson = JSONObject().apply {
+                put("id", cloudDocId)
+                put("userId", resolvedKey)
+                put("contactId", targetCid)
+                put("sender", if (isFromMe) "me" else "them")
+                put("text", text)
+                put("messageType", messageType.ifBlank { "text" })
+                if (!mediaData.isNullOrBlank()) put("mediaData", mediaData) else put("mediaData", JSONObject.NULL)
+                put("durationSec", durationSec)
+                put("expiresAtMs", 0L)
+                put("timeLabel", timeLabel)
+                put("aiGenerated", aiGenerated)
+                put("receiptStatus", resolvedReceipt)
+                put("isOneSeen", isOneSeen)
+                put("isOpened", isOpened)
+                put("opened", isOpened)
+                put("senderMessageId", cloudDocId)
+                if (!replyToText.isNullOrBlank()) put("replyToText", replyToText)
+                if (!replyToSender.isNullOrBlank()) put("replyToSender", replyToSender)
+                if (!replyToMessageId.isNullOrBlank()) put("replyToMessageId", replyToMessageId)
+                put("createdAtSec", nowSec)
+                put("createdAtNanos", ((createdAtMs % 1000L) * 1_000_000L).toInt())
+            }
+
+            val listMsgs = mutableListOf<JSONObject>()
+            for (i in 0 until msgArr.length()) {
+                msgArr.optJSONObject(i)?.let { listMsgs.add(it) }
+            }
+            listMsgs.add(msgJson)
+            listMsgs.sortWith(
+                compareBy<JSONObject>(
+                    { it.optLong("createdAtSec", 0L) },
+                    { it.optInt("createdAtNanos", 0) }
+                )
+            )
+            val sortedArr = JSONArray()
+            listMsgs.forEach { sortedArr.put(it) }
+            msgsObj.put(targetCid, sortedArr)
+
+            if (!isFromMe && !isActiveOpen && resolvedReceipt != MessageReceiptStatus.READ.key) {
+                val prevUnread = matchedContact.optLong("unreadCount", 0L)
+                matchedContact.put("unreadCount", prevUnread + 1L)
+                if (!matchedContact.optBoolean("muted", false)) {
+                    _incomingAlerts.tryEmit(
+                        IncomingMessageAlert(
+                            contactId = targetCid,
+                            senderName = matchedContact.optString("name", peerDisplayName.ifBlank { cleanPeerHandle }),
+                            senderHandle = cleanPeerHandle,
+                            text = text,
+                            recipientUserId = resolvedKey
+                        )
+                    )
+                }
+            }
+            if (!peerPhotoData.isNullOrBlank() && matchedContact.isNull("photoData")) {
+                matchedContact.put("photoData", peerPhotoData)
+            }
+            matchedContact.put("updatedAtSec", maxOf(matchedContact.optLong("updatedAtSec", 0L), nowSec))
+            acc.put("messages", msgsObj)
+            acc.put("contacts", contacts)
+            refreshContactPreviewFromMessagesUnlocked(acc, targetCid)
+            root.put(resolvedKey, acc)
+            writeRootUnlocked(
+                root = root,
+                notifyProfile = false,
+                notifyContacts = true,
+                notifyMessages = true,
+                notifyStories = false
+            )
+            targetCid
+        }
     }
 }
 

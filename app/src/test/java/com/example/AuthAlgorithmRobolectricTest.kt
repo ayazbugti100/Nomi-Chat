@@ -21,6 +21,7 @@ import com.example.ui.auth.AuthScreen
 import com.example.ui.auth.GoogleSignInAccountInfo
 import com.example.ui.theme.NomiChatTheme
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.json.JSONArray
 import org.json.JSONObject
@@ -327,5 +328,113 @@ class AuthAlgorithmRobolectricTest {
         assertFalse(signedIn.isNewUser)
         assertEquals(created.userId, signedIn.userId)
         assertEquals(created.username, signedIn.username)
+    }
+
+    @Test
+    fun legacyGoogleUidPromotesToCanonicalFirebaseUidWithoutCreatingDuplicateAccount() = runTest {
+        val store = LocalAuthStore(context)
+
+        val initial = NomiChatRepository.loginGoogleAccount(
+            store = store,
+            wsManager = null,
+            uid = "gusr_sub_999",
+            displayName = "Legacy User",
+            email = "legacy@gmail.com",
+            emailVerified = true
+        ) as NomiChatRepository.UsernameAuthResult.Success
+        assertTrue(initial.isNewUser)
+        assertEquals("gusr_sub_999", initial.userId)
+
+        val promoted = NomiChatRepository.loginGoogleAccount(
+            store = store,
+            wsManager = null,
+            uid = "firebase_uid_999",
+            displayName = "Legacy User",
+            email = "legacy@gmail.com",
+            emailVerified = true,
+            legacyUid = "gusr_sub_999"
+        ) as NomiChatRepository.UsernameAuthResult.Success
+
+        assertFalse(promoted.isNewUser)
+        assertEquals("firebase_uid_999", promoted.userId)
+        assertEquals(initial.username, promoted.username)
+
+        val root = JSONObject(File(context.filesDir, "nomi_auth_users.json").readText())
+        assertEquals(1, root.length())
+    }
+
+    @Test
+    fun syncedCloudMessageDeduplicatesAndRespectsPermanentDelete() = runTest {
+        val store = LocalAuthStore(context)
+        val user = NomiChatRepository.loginGoogleAccount(
+            store = store,
+            wsManager = null,
+            uid = "fb_uid_sync_1",
+            displayName = "Sync Owner",
+            email = "syncowner@gmail.com",
+            emailVerified = true
+        ) as NomiChatRepository.UsernameAuthResult.Success
+
+        val cid = store.applySyncedCloudMessage(
+            ownerKey = user.userId,
+            cloudDocId = "m_cloud_1",
+            isFromMe = false,
+            peerUid = "fb_uid_peer_2",
+            peerUsername = "peer_two",
+            peerDisplayName = "Peer Two",
+            peerPhotoData = null,
+            text = "Hello from Firestore",
+            messageType = "text",
+            mediaData = null,
+            durationSec = 0L,
+            timeLabel = "12:00 PM",
+            createdAtMs = 1_700_000_000_000L,
+            receiptStatus = "sent",
+            isOneSeen = false,
+            isOpened = false,
+            aiGenerated = false,
+            replyToText = null,
+            replyToSender = null,
+            replyToMessageId = null
+        )
+        assertNotNull(cid)
+
+        // Applying same doc ID with updated receipt updates in-place instead of duplicating
+        store.applySyncedCloudMessage(
+            ownerKey = user.userId,
+            cloudDocId = "m_cloud_1",
+            isFromMe = false,
+            peerUid = "fb_uid_peer_2",
+            peerUsername = "peer_two",
+            peerDisplayName = "Peer Two",
+            peerPhotoData = null,
+            text = "Hello from Firestore",
+            messageType = "text",
+            mediaData = null,
+            durationSec = 0L,
+            timeLabel = "12:00 PM",
+            createdAtMs = 1_700_000_000_000L,
+            receiptStatus = "read",
+            isOneSeen = false,
+            isOpened = false,
+            aiGenerated = false,
+            replyToText = null,
+            replyToSender = null,
+            replyToMessageId = null
+        )
+
+        val msgsBeforeDelete = store.observeMessages(user.userId, cid!!).first()
+        assertEquals(1, msgsBeforeDelete.size)
+        assertEquals("read", msgsBeforeDelete.first().receiptStatus)
+
+        // Permanent remote delete removes the message
+        store.applyRemoteMessageDelete(
+            JSONObject().apply {
+                put("userId", user.userId)
+                put("messageId", "m_cloud_1")
+            }
+        )
+        val msgsAfterDelete = store.observeMessages(user.userId, cid).first()
+        assertTrue(msgsAfterDelete.isEmpty())
     }
 }

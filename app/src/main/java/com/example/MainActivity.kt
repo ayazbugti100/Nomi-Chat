@@ -2,6 +2,7 @@ package com.example
 
 import android.Manifest
 import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -9,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -101,6 +103,7 @@ import com.example.data.model.UiState
 import com.example.data.network.NetworkConnectivityObserver
 import com.example.data.preferences.UserAppPreferences
 import com.example.data.preferences.UserPreferencesRepository
+import com.example.data.repository.FirestoreMessagingRepository
 import com.example.data.repository.NomiChatRepository
 import com.example.data.security.PendingAuthCredentials
 import com.example.data.websocket.NeonWebSocketManager
@@ -109,6 +112,7 @@ import com.example.notifications.MessageNotificationHelper
 import com.example.webrtc.CallSessionState
 import com.example.ui.auth.AuthScreen
 import com.example.ui.auth.GoogleSignInAccountInfo
+import com.example.ui.auth.firebaseUserToGoogleInfo
 import com.example.ui.auth.onGoogleSignInClicked
 import com.example.ui.auth.signOutUser
 import com.example.ui.components.AvatarCircle
@@ -148,6 +152,11 @@ import com.example.ui.theme.MintLight
 import com.example.ui.theme.MintOnlineGlow
 import com.example.ui.theme.NomiChatTheme
 import com.example.ui.viewmodel.NomiChatViewModel
+import com.google.firebase.FirebaseApp
+import com.google.firebase.appcheck.FirebaseAppCheck
+import com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory
+import com.google.firebase.appcheck.recaptcha.RecaptchaAppCheckProviderFactory
+import com.google.firebase.auth.FirebaseAuth
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -157,12 +166,68 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+private const val APP_CHECK_TAG = "AppCheckInit"
+private const val DEBUG_TOKEN_EXTRA = "FIREBASE_APPCHECK_DEBUG_TOKEN"
+private const val DEBUG_STORE_PREFIX = "com.google.firebase.appcheck.debug.store."
+private const val DEBUG_SECRET_KEY = "com.google.firebase.appcheck.debug.DEBUG_SECRET"
+private const val RECAPTCHA_SITE_KEY_RES = "recaptcha_site_key"
+
+fun configureAppCheck(context: Context, intent: Intent?) {
+    try {
+        if (FirebaseApp.getApps(context).isEmpty()) {
+            FirebaseApp.initializeApp(context)
+        }
+        val app = FirebaseApp.getApps(context).firstOrNull() ?: return
+
+        if (BuildConfig.DEBUG) {
+            val debugToken = intent?.getStringExtra(DEBUG_TOKEN_EXTRA)
+            if (!debugToken.isNullOrEmpty()) {
+                val persistenceKey = app.persistenceKey
+                val prefs = context.getSharedPreferences(
+                    "$DEBUG_STORE_PREFIX$persistenceKey",
+                    Context.MODE_PRIVATE
+                )
+                prefs.edit()
+                    .putString(DEBUG_SECRET_KEY, debugToken)
+                    .commit()
+                Log.d(APP_CHECK_TAG, "App Check debug secret configured successfully.")
+            }
+            FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
+                DebugAppCheckProviderFactory.getInstance()
+            )
+            Log.d(APP_CHECK_TAG, "DebugAppCheckProviderFactory installed.")
+        } else {
+            val resId = context.resources.getIdentifier(
+                RECAPTCHA_SITE_KEY_RES,
+                "string",
+                context.packageName
+            )
+            if (resId != 0) {
+                val siteKey = context.getString(resId)
+                if (siteKey.isNotBlank()) {
+                    FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
+                        RecaptchaAppCheckProviderFactory.getInstance(siteKey)
+                    )
+                    Log.d(APP_CHECK_TAG, "RecaptchaAppCheckProviderFactory installed.")
+                } else {
+                    Log.e(APP_CHECK_TAG, "recaptcha_site_key resource string is blank.")
+                }
+            } else {
+                Log.e(APP_CHECK_TAG, "recaptcha_site_key string resource not found in package.")
+            }
+        }
+    } catch (e: Exception) {
+        Log.e(APP_CHECK_TAG, "Failed to initialize Firebase App Check", e)
+    }
+}
+
 class MainActivity : ComponentActivity() {
     private var notificationContactIdState by mutableStateOf<String?>(null)
     private var notificationOpenAdminState by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        configureAppCheck(this, intent)
 
         MessageNotificationHelper.ensureChannel(applicationContext)
         notificationContactIdState = intent?.getStringExtra(MessageNotificationHelper.EXTRA_CONTACT_ID)
@@ -263,6 +328,36 @@ fun AppNavigation(
     LaunchedEffect(activeUserId, activeUsername) {
         if (activeUserId.isNotBlank() && activeUsername.isNotBlank()) {
             activeSessionState = activeUserId to activeUsername
+            val fbUser = runCatching { FirebaseAuth.getInstance().currentUser }.getOrNull()
+            if (activeUserId.startsWith("gusr_") && fbUser != null && !fbUser.isAnonymous) {
+                val fbInfo = firebaseUserToGoogleInfo(fbUser)
+                if (fbInfo != null) {
+                    val promoted = withContext(Dispatchers.IO) {
+                        NomiChatRepository.loginGoogleAccount(
+                            store = LocalAuthStore(appContext),
+                            wsManager = NeonWebSocketManager.getInstance(appContext),
+                            uid = fbInfo.uid,
+                            displayName = fbInfo.displayName,
+                            email = fbInfo.email,
+                            emailVerified = fbInfo.emailVerified,
+                            preferredUsername = activeUsername,
+                            preferredDob = prefs?.preferredDob.orEmpty().ifBlank { "2000-01-01" },
+                            legacyUid = activeUserId,
+                            messagingRepo = FirestoreMessagingRepository(appContext)
+                        )
+                    }
+                    if (promoted is NomiChatRepository.UsernameAuthResult.Success) {
+                        activeSessionState = promoted.userId to promoted.username
+                        preferencesRepository.saveActiveSession(
+                            userId = promoted.userId,
+                            username = promoted.username,
+                            email = promoted.email,
+                            emailVerified = promoted.emailVerified
+                        )
+                        return@LaunchedEffect
+                    }
+                }
+            }
             val outcome = NomiChatRepository.validateUsernameSession(LocalAuthStore(appContext), activeUserId, activeUsername)
             when (outcome) {
                 is NomiChatRepository.UsernameAuthResult.Success -> {
@@ -310,7 +405,49 @@ fun AppNavigation(
                 activeSessionState = null
             }
         } else {
-            activeSessionState = null
+            val fbUser = runCatching { FirebaseAuth.getInstance().currentUser }.getOrNull()
+            val fbInfo = if (fbUser != null && !fbUser.isAnonymous) firebaseUserToGoogleInfo(fbUser) else null
+            if (fbInfo != null) {
+                val restored = withContext(Dispatchers.IO) {
+                    NomiChatRepository.loginGoogleAccount(
+                        store = LocalAuthStore(appContext),
+                        wsManager = NeonWebSocketManager.getInstance(appContext),
+                        uid = fbInfo.uid,
+                        displayName = fbInfo.displayName,
+                        email = fbInfo.email,
+                        emailVerified = fbInfo.emailVerified,
+                        preferredUsername = prefs?.preferredUsername.orEmpty(),
+                        preferredDob = prefs?.preferredDob.orEmpty().ifBlank { "2000-01-01" },
+                        legacyUid = fbInfo.legacyUid,
+                        messagingRepo = FirestoreMessagingRepository(appContext)
+                    )
+                }
+                when (restored) {
+                    is NomiChatRepository.UsernameAuthResult.Success -> {
+                        preferencesRepository.saveActiveSession(
+                            userId = restored.userId,
+                            username = restored.username,
+                            email = restored.email.ifBlank { fbInfo.email },
+                            emailVerified = restored.emailVerified || fbInfo.emailVerified
+                        )
+                        activeSessionState = restored.userId to restored.username
+                    }
+                    is NomiChatRepository.UsernameAuthResult.Banned -> {
+                        preferencesRepository.saveActiveSession(
+                            userId = restored.userId,
+                            username = restored.username,
+                            email = fbInfo.email,
+                            emailVerified = fbInfo.emailVerified
+                        )
+                        activeSessionState = restored.userId to restored.username
+                    }
+                    is NomiChatRepository.UsernameAuthResult.Error -> {
+                        activeSessionState = null
+                    }
+                }
+            } else {
+                activeSessionState = null
+            }
         }
     }
 
@@ -432,7 +569,9 @@ fun AppNavigation(
                                 email = accountInfo.email,
                                 emailVerified = accountInfo.emailVerified,
                                 preferredUsername = prefs.preferredUsername,
-                                preferredDob = prefs.preferredDob.ifBlank { "2000-01-01" }
+                                preferredDob = prefs.preferredDob.ifBlank { "2000-01-01" },
+                                legacyUid = accountInfo.legacyUid,
+                                messagingRepo = FirestoreMessagingRepository(appContext)
                             )
                         }
                         when (authResult) {
@@ -892,10 +1031,17 @@ private fun NomiChatMainShell(
                 val currentThread = activeContact
                 if (currentThread != null) {
                     val replyingToMessage by viewModel.replyingToMessage.collectAsStateWithLifecycle()
+                    val broadcastCandidateThreads by viewModel.broadcastCandidateThreads.collectAsStateWithLifecycle()
+                    val selectedBroadcastRecipientIds by viewModel.selectedBroadcastRecipientIds.collectAsStateWithLifecycle()
                     ConversationScreen(
                         contact = currentThread,
                         messagesState = activeMessagesState,
                         currentUserProfile = profile,
+                        candidateThreads = broadcastCandidateThreads,
+                        selectedBroadcastRecipientIds = selectedBroadcastRecipientIds,
+                        onUpdateSelectedRecipients = viewModel::setBroadcastRecipients,
+                        onClearSelectedRecipients = viewModel::clearBroadcastRecipients,
+                        onViewContactProfile = { viewModel.trackProfileOrChatView(currentThread, "profile_picture") },
                         isContactTyping = isContactTyping,
                         smartAiEnabled = prefs.smartAiEnabled,
                         quickSuggestions = quickSuggestions,
@@ -1042,6 +1188,11 @@ private fun NomiChatMainShell(
                         pendingModerationCount = pendingModerationCount,
                         onOpenAdminModeration = { if (isAdminSession) isAdminPanelOpen = true },
                         onOpenQrCode = { isQrCodeOpen = true },
+                        viewTrackerSummary = viewTrackerSummary,
+                        onOpenViewersModal = {
+                            isViewersModalOpen = true
+                            viewModel.markAllProfileViewsSeen()
+                        },
                         myStories = myStories,
                         onOpenMyStory = { group ->
                             activeStoryAuthorKey = group.firstOrNull()?.let { it.userId.ifBlank { it.authorUsername } }

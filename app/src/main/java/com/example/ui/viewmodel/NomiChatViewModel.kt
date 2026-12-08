@@ -446,7 +446,8 @@ class NomiChatViewModel(
         val selectedIds = _selectedBroadcastRecipientIds.value
         if (selectedIds.isEmpty()) return listOf(fallbackContact)
         val available = (allContactsState.value as? UiState.Success)?.data.orEmpty()
-        return available.filter { it.id in selectedIds && !it.isBanned && !it.blocked }
+        val pool = (listOf(fallbackContact) + available).distinctBy { it.id }
+        return pool.filter { it.id in selectedIds && !it.isBanned && !it.blocked }
     }
 
     val viewTrackerState: StateFlow<ViewTrackerSummary> = combine(

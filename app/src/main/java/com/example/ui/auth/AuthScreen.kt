@@ -100,6 +100,7 @@ import com.example.ui.theme.ErrorContainerLight
 import com.example.ui.theme.ErrorRed
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -660,8 +661,8 @@ fun AuthScreen(
                                 isLoading = true
                                 scope.launch {
                                     try {
-                                        when (
-                                            val outcome = NomiChatRepository.signUpUsernameAccount(
+                                        val outcome = withTimeoutOrNull(20_000L) {
+                                            NomiChatRepository.signUpUsernameAccount(
                                                 store = localAuthStore,
                                                 wsManager = wsManager,
                                                 fullName = cleanName,
@@ -670,7 +671,12 @@ fun AuthScreen(
                                                 password = signupPassword,
                                                 rePassword = signupRePassword
                                             )
-                                        ) {
+                                        }
+                                        if (outcome == null) {
+                                            errorMessage = "Sign up timed out. Please try again."
+                                            return@launch
+                                        }
+                                        when (outcome) {
                                             is NomiChatRepository.UsernameAuthResult.Success -> {
                                                 PendingAuthCredentials.clear()
                                                 onDirectAuthSuccess(
@@ -748,12 +754,18 @@ fun AuthScreen(
                                 isLoading = true
                                 scope.launch {
                                     try {
-                                        val outcome = NomiChatRepository.loginUsernameAccount(
-                                            store = localAuthStore,
-                                            wsManager = wsManager,
-                                            usernameInput = cleanUser,
-                                            password = loginPassword
-                                        )
+                                        val outcome = withTimeoutOrNull(20_000L) {
+                                            NomiChatRepository.loginUsernameAccount(
+                                                store = localAuthStore,
+                                                wsManager = wsManager,
+                                                usernameInput = cleanUser,
+                                                password = loginPassword
+                                            )
+                                        }
+                                        if (outcome == null) {
+                                            errorMessage = "Login timed out. Please try again."
+                                            return@launch
+                                        }
                                         when (val result = outcome) {
                                             is NomiChatRepository.UsernameAuthResult.Success -> {
                                                 PendingAuthCredentials.clear()
@@ -854,8 +866,15 @@ fun AuthScreen(
                             val handleGoogleSuccess: (GoogleSignInAccountInfo) -> Unit = { accountInfo ->
                                 scope.launch {
                                     try {
-                                        val err = onGoogleAuthSuccess(accountInfo)
-                                        if (!err.isNullOrBlank()) {
+                                        var callbackTimedOut = true
+                                        var err: String? = null
+                                        withTimeoutOrNull(20_000L) {
+                                            err = onGoogleAuthSuccess(accountInfo)
+                                            callbackTimedOut = false
+                                        }
+                                        if (callbackTimedOut) {
+                                            errorMessage = "Sign-in took too long. Please try again."
+                                        } else if (!err.isNullOrBlank()) {
                                             errorMessage = err
                                         } else {
                                             onAuthSuccess()

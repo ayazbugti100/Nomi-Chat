@@ -47,12 +47,14 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Videocam
@@ -61,6 +63,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Verified
 import androidx.compose.material.icons.outlined.Archive
 import androidx.compose.material.icons.outlined.Block
+import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.EmojiEmotions
 import androidx.compose.material.icons.outlined.Flag
@@ -73,16 +76,24 @@ import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Timer
 import androidx.compose.material.icons.outlined.Unarchive
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -170,6 +181,11 @@ fun ConversationScreen(
     onBack: () -> Unit,
     currentUserProfile: UserProfile? = null,
     networkStatus: NetworkStatus = NetworkStatus(),
+    candidateThreads: List<ChatThread> = emptyList(),
+    selectedBroadcastRecipientIds: Set<String> = emptySet(),
+    onUpdateSelectedRecipients: (Set<String>) -> Unit = {},
+    onClearSelectedRecipients: () -> Unit = {},
+    onViewContactProfile: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -188,6 +204,7 @@ fun ConversationScreen(
     var activeOneSeenMessage by remember { mutableStateOf<ChatMessage?>(null) }
     var showEmojiPicker by remember { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
+    var showSelectRecipientsDialog by remember { mutableStateOf(false) }
     var showProfileDialog by remember { mutableStateOf(false) }
     var showReportDialog by remember { mutableStateOf(false) }
     var showAttachmentDialog by remember { mutableStateOf(false) }
@@ -333,7 +350,10 @@ fun ConversationScreen(
                     modifier = Modifier
                         .weight(1f)
                         .clip(RoundedCornerShape(12.dp))
-                        .clickable { showProfileDialog = true }
+                        .clickable {
+                            showProfileDialog = true
+                            onViewContactProfile?.invoke()
+                        }
                         .padding(horizontal = 4.dp, vertical = 4.dp)
                         .testTag("contact_profile_header"),
                     verticalAlignment = Alignment.CenterVertically
@@ -501,6 +521,15 @@ fun ConversationScreen(
                         ) {
                             showOverflowMenu = false
                             showProfileDialog = true
+                            onViewContactProfile?.invoke()
+                        }
+                        ChatMenuItem(
+                            label = stringResource(R.string.menu_select_recipients),
+                            icon = Icons.Outlined.CheckCircle,
+                            testTag = "menu_item_select_recipients"
+                        ) {
+                            showOverflowMenu = false
+                            showSelectRecipientsDialog = true
                         }
                         ChatMenuItem(
                             label = stringResource(R.string.menu_search),
@@ -821,6 +850,60 @@ fun ConversationScreen(
                                 modifier = Modifier.size(16.dp)
                             )
                         }
+                    }
+                }
+            }
+        }
+
+        AnimatedVisibility(visible = selectedBroadcastRecipientIds.isNotEmpty() && !isMessagingDisabled) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                    .testTag("selected_recipients_banner"),
+                shape = RoundedCornerShape(12.dp),
+                color = EmeraldMid.copy(alpha = 0.12f),
+                border = BorderStroke(1.dp, EmeraldMid.copy(alpha = 0.45f))
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { showSelectRecipientsDialog = true }
+                            .padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.CheckCircle,
+                            contentDescription = null,
+                            tint = EmeraldMid,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "Targeting strictly ${selectedBroadcastRecipientIds.size} selected recipient(s)",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = EmeraldDark
+                        )
+                    }
+                    IconButton(
+                        onClick = onClearSelectedRecipients,
+                        modifier = Modifier.size(28.dp).testTag("selected_recipients_clear_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Clear selected recipients",
+                            tint = EmeraldDark,
+                            modifier = Modifier.size(16.dp)
+                        )
                     }
                 }
             }
@@ -1155,6 +1238,22 @@ fun ConversationScreen(
         )
     }
 
+    if (showSelectRecipientsDialog) {
+        val allOptions = remember(candidateThreads, contact) {
+            val combined = (listOf(contact) + candidateThreads)
+                .filter { !it.isBanned && !it.blocked }
+                .distinctBy { it.id }
+            combined
+        }
+        MultiSelectRecipientsDialog(
+            candidateThreads = allOptions,
+            selectedIds = if (selectedBroadcastRecipientIds.isEmpty()) setOf(contact.id) else selectedBroadcastRecipientIds,
+            onApply = onUpdateSelectedRecipients,
+            onClear = onClearSelectedRecipients,
+            onDismiss = { showSelectRecipientsDialog = false }
+        )
+    }
+
     activeOneSeenMessage?.let { targetMsg ->
         OneSeenViewerModal(
             msg = targetMsg,
@@ -1163,6 +1262,255 @@ fun ConversationScreen(
                 activeOneSeenMessage = null
             }
         )
+    }
+}
+
+@Composable
+fun MultiSelectRecipientsDialog(
+    candidateThreads: List<ChatThread>,
+    selectedIds: Set<String>,
+    onApply: (Set<String>) -> Unit,
+    onClear: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    var currentSelection by remember(selectedIds) { mutableStateOf(selectedIds) }
+    var filterText by remember { mutableStateOf("") }
+
+    val filteredList = remember(candidateThreads, filterText) {
+        val q = filterText.trim().lowercase()
+        if (q.isEmpty()) candidateThreads else {
+            candidateThreads.filter {
+                it.name.lowercase().contains(q) ||
+                    it.username.lowercase().contains(q) ||
+                    (it.threadType == "group" && "group".contains(q))
+            }
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth(0.92f)
+                .widthIn(max = 480.dp)
+                .testTag("multi_select_recipients_dialog"),
+            shape = RoundedCornerShape(20.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 6.dp
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.multi_select_title),
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = stringResource(R.string.multi_select_subtitle),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier
+                            .size(32.dp)
+                            .testTag("multi_select_close_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Close",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    TextButton(
+                        onClick = { currentSelection = candidateThreads.map { it.id }.toSet() },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("multi_select_select_all_button")
+                    ) {
+                        Text(stringResource(R.string.multi_select_select_all))
+                    }
+                    TextButton(
+                        onClick = { currentSelection = emptySet() },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("multi_select_clear_button")
+                    ) {
+                        Text(stringResource(R.string.multi_select_clear))
+                    }
+                }
+
+                if (candidateThreads.size > 4) {
+                    OutlinedTextField(
+                        value = filterText,
+                        onValueChange = { filterText = it },
+                        placeholder = { Text("Filter chats or groups…") },
+                        singleLine = true,
+                        leadingIcon = {
+                            Icon(Icons.Outlined.Search, contentDescription = null)
+                        },
+                        trailingIcon = {
+                            if (filterText.isNotEmpty()) {
+                                IconButton(onClick = { filterText = "" }) {
+                                    Icon(Icons.Default.Close, contentDescription = "Clear search")
+                                }
+                            }
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("multi_select_search_input")
+                    )
+                }
+
+                if (candidateThreads.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 24.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = stringResource(R.string.multi_select_empty),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 320.dp)
+                            .testTag("multi_select_recipients_list"),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        items(filteredList, key = { it.id }) { thread ->
+                            val isChecked = thread.id in currentSelection
+                            val toggle = {
+                                currentSelection = if (isChecked) {
+                                    currentSelection - thread.id
+                                } else {
+                                    currentSelection + thread.id
+                                }
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable(onClick = toggle)
+                                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                                    .testTag("multi_select_item_${thread.id}"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Checkbox(
+                                    checked = isChecked,
+                                    onCheckedChange = { toggle() },
+                                    colors = CheckboxDefaults.colors(
+                                        checkedColor = EmeraldMid,
+                                        checkmarkColor = Color.White
+                                    ),
+                                    modifier = Modifier.testTag("multi_select_checkbox_${thread.id}")
+                                )
+                                AvatarCircle(
+                                    name = thread.name,
+                                    photoData = thread.photoData,
+                                    isGroup = thread.threadType == "group",
+                                    size = 36.dp
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Text(
+                                            text = thread.name,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (thread.threadType == "group") {
+                                            Surface(
+                                                shape = RoundedCornerShape(6.dp),
+                                                color = EmeraldMid.copy(alpha = 0.15f)
+                                            ) {
+                                                Text(
+                                                    text = "Group",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = EmeraldDark,
+                                                    fontWeight = FontWeight.Bold,
+                                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (thread.username.isNotBlank()) {
+                                        Text(
+                                            text = "@${thread.username}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(onClick = onDismiss) {
+                        Text(stringResource(R.string.cancel))
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Button(
+                        onClick = {
+                            if (currentSelection.isEmpty()) {
+                                onClear()
+                            } else {
+                                onApply(currentSelection)
+                            }
+                            onDismiss()
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = EmeraldMid),
+                        modifier = Modifier.testTag("multi_select_confirm_button")
+                    ) {
+                        Text(
+                            text = if (currentSelection.isEmpty()) {
+                                stringResource(R.string.multi_select_clear)
+                            } else {
+                                "${stringResource(R.string.multi_select_apply)} (${currentSelection.size})"
+                            },
+                            color = Color.White
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 

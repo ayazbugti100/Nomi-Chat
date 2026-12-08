@@ -7,21 +7,8 @@ const {
   assertSucceeds,
   assertFails,
 } = require('@firebase/rules-unit-testing');
-const {
-  doc,
-  getDoc,
-  setDoc,
-  updateDoc,
-  collection,
-  getDocs,
-  query,
-  orderBy,
-  serverTimestamp,
-  increment,
-} = require('firebase/firestore');
 
 const PROJECT_ID = 'com-aistudio-nomichat-kq-6deb9';
-const DATABASE_ID = 'ai-studio-android-nomichat-c179c243-5000-4f9b-91a8-e4e3c0ffa23a';
 const [HOST, PORT_STR] = (process.env.FIRESTORE_EMULATOR_HOST || '127.0.0.1:8085').split(':');
 
 let testEnv;
@@ -44,8 +31,33 @@ test.after(async () => {
 });
 
 test.beforeEach(async () => {
-  await testEnv.clearFirestore();
+  if (testEnv) {
+    await testEnv.clearFirestore();
+  }
 });
+
+function pastDate(msOffset = 1000) {
+  return new Date(Date.now() - msOffset);
+}
+
+function buildPublicHandlePayload(authUid, handle, overrides = {}) {
+  return {
+    authUid,
+    userId: authUid,
+    handle,
+    displayName: handle,
+    photoData: '',
+    bannerData: '',
+    bio: 'Dream Big...',
+    online: true,
+    showOnlineStatus: true,
+    verified: false,
+    accountStatus: 'active',
+    createdAt: pastDate(),
+    updatedAt: pastDate(),
+    ...overrides,
+  };
+}
 
 function buildViewPayload(ownerUid, viewerUid, overrides = {}) {
   return {
@@ -61,91 +73,316 @@ function buildViewPayload(ownerUid, viewerUid, overrides = {}) {
     seenByOwner: false,
     viewCount: 1,
     viewedAtMs: Date.now(),
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
+    createdAt: pastDate(),
+    updatedAt: pastDate(),
+    ...overrides,
+  };
+}
+
+function buildChatSummaryPayload(chatId, senderUid, peerUid, messageId, overrides = {}) {
+  return {
+    chatId,
+    participantUids: [senderUid, peerUid].sort(),
+    lastMessageText: 'Hello Neon!',
+    lastSenderUid: senderUid,
+    lastSenderHandle: senderUid,
+    lastSenderName: 'Sender',
+    lastMessageId: messageId,
+    lastMessageTimeLabel: '12:00 PM',
+    lastActivityMs: Date.now(),
+    updatedAt: pastDate(),
+    ...overrides,
+  };
+}
+
+function buildMessagePayload(senderUid, peerUid, overrides = {}) {
+  return {
+    senderUid,
+    recipientUid: peerUid,
+    participantUids: [senderUid, peerUid].sort(),
+    senderUsername: senderUid,
+    senderDisplayName: 'Sender',
+    senderPhotoData: '',
+    senderContactId: 'c_1',
+    text: 'Hello Neon!',
+    messageType: 'text',
+    mediaData: '',
+    durationSec: 0,
+    timeLabel: '12:00 PM',
+    receiptStatus: 'sent',
+    isOneSeen: false,
+    isOpened: false,
+    aiGenerated: false,
+    replyToText: '',
+    replyToSender: '',
+    replyToMessageId: '',
+    createdAtMs: Date.now(),
+    createdAt: pastDate(),
+    updatedAt: pastDate(),
+    ...overrides,
+  };
+}
+
+function buildStoryPayload(authorUid, overrides = {}) {
+  const now = Date.now();
+  return {
+    authorUid,
+    userId: authorUid,
+    authorName: 'Alice',
+    authorUsername: 'alice',
+    authorPhotoData: '',
+    mediaData: 'data:image/jpeg;base64,AAAA',
+    mediaType: 'image',
+    caption: 'Hello world',
+    storyFont: 'noto_nastaliq',
+    musicTag: '',
+    overlayText: '',
+    overlayColorHex: 0xFFFFFFFF,
+    overlayYFraction: 0.5,
+    stickersJson: '',
+    drawingJson: '',
+    cropMode: 'crop',
+    rotationDegrees: 0,
+    viewedByUids: [],
+    likedByUids: [],
+    createdAtMs: now,
+    expiresAtMs: now + 86_400_000,
+    createdAt: pastDate(),
+    updatedAt: pastDate(),
     ...overrides,
   };
 }
 
 test('unauthenticated users cannot read or write any collections', async () => {
-  const unauthDb = testEnv.unauthenticatedContext().firestore(DATABASE_ID);
-  await assertFails(getDoc(doc(unauthDb, 'public_handles', 'alice')));
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  await assertFails(unauthDb.collection('public_handles').doc('alice').get());
+  await assertFails(unauthDb.collection('users').doc('uid_alice').get());
   await assertFails(
-    setDoc(doc(unauthDb, 'users', 'owner_1', 'profile_chat_views', 'viewer_1'), buildViewPayload('owner_1', 'viewer_1'))
+    unauthDb.collection('users').doc('owner_1').collection('profile_chat_views').doc('viewer_1')
+      .set(buildViewPayload('owner_1', 'viewer_1'))
   );
-  await assertFails(getDocs(collection(unauthDb, 'users', 'owner_1', 'profile_chat_views')));
+  await assertFails(unauthDb.collection('users').doc('owner_1').collection('profile_chat_views').get());
+  await assertFails(unauthDb.collection('chats').get());
+  await assertFails(unauthDb.collection('stories').get());
 });
 
-test('public handle supports single-doc owner write and signed-in peer get, but denies list scraping', async () => {
-  const aliceDb = testEnv.authenticatedContext('uid_alice').firestore(DATABASE_ID);
-  const bobDb = testEnv.authenticatedContext('uid_bob').firestore(DATABASE_ID);
+test('public handle supports single-doc owner write, merge update without createdAt overwrite, and denies scraping', async () => {
+  const aliceDb = testEnv.authenticatedContext('uid_alice').firestore();
+  const bobDb = testEnv.authenticatedContext('uid_bob').firestore();
 
   await assertSucceeds(
-    setDoc(doc(aliceDb, 'public_handles', 'alice'), {
-      authUid: 'uid_alice',
-      userId: 'gusr_alice',
-      handle: 'alice',
-      displayName: 'Alice',
-      photoData: '',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    })
+    aliceDb.collection('public_handles').doc('alice')
+      .set(buildPublicHandlePayload('uid_alice', 'alice', { displayName: 'Alice' }))
   );
 
-  // Signed-in peer can read single handle doc
-  await assertSucceeds(getDoc(doc(bobDb, 'public_handles', 'alice')));
-
-  // Bulk list is strictly denied
-  await assertFails(getDocs(collection(bobDb, 'public_handles')));
-
-  // Bob cannot hijack Alice's handle
-  await assertFails(
-    setDoc(doc(bobDb, 'public_handles', 'alice'), {
-      authUid: 'uid_bob',
-      userId: 'gusr_bob',
-      handle: 'alice',
-      displayName: 'Mallory',
-      photoData: '',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    })
-  );
-});
-
-test('viewer creates and increments profile/chat view event and owner lists & marks seen', async () => {
-  const ownerDb = testEnv.authenticatedContext('uid_owner').firestore(DATABASE_ID);
-  const viewerDb = testEnv.authenticatedContext('uid_viewer').firestore(DATABASE_ID);
-  const intruderDb = testEnv.authenticatedContext('uid_intruder').firestore(DATABASE_ID);
-
-  // Viewer creates view event (profile picture)
+  // Merge update omitting createdAt succeeds while preserving createdAt
   await assertSucceeds(
-    setDoc(
-      doc(viewerDb, 'users', 'uid_owner', 'profile_chat_views', 'uid_viewer'),
-      buildViewPayload('uid_owner', 'uid_viewer')
+    aliceDb.collection('public_handles').doc('alice').set(
+      {
+        authUid: 'uid_alice',
+        userId: 'uid_alice',
+        handle: 'alice',
+        displayName: 'Alice Updated',
+        photoData: '',
+        bannerData: '',
+        bio: 'Updated bio',
+        online: true,
+        showOnlineStatus: true,
+        verified: false,
+        accountStatus: 'active',
+        updatedAt: pastDate(500),
+      },
+      { merge: true }
     )
   );
 
-  // Owner queries list using the exact app orderBy query
-  const listQuery = query(
-    collection(ownerDb, 'users', 'uid_owner', 'profile_chat_views'),
-    orderBy('viewedAtMs', 'desc')
+  await assertSucceeds(bobDb.collection('public_handles').doc('alice').get());
+  await assertFails(bobDb.collection('public_handles').get());
+
+  await assertFails(
+    bobDb.collection('public_handles').doc('alice')
+      .set(buildPublicHandlePayload('uid_bob', 'alice', { displayName: 'Mallory' }))
   );
-  const snap = await assertSucceeds(getDocs(listQuery));
+});
+
+test('owner can manage private profile and contacts, peers are denied', async () => {
+  const aliceDb = testEnv.authenticatedContext('uid_alice').firestore();
+  const bobDb = testEnv.authenticatedContext('uid_bob').firestore();
+
+  await assertSucceeds(
+    aliceDb.collection('users').doc('uid_alice').set({
+      userId: 'uid_alice',
+      displayName: 'Alice',
+      username: 'alice',
+      email: 'alice@example.com',
+      bio: 'Hello',
+      dob: '2000-01-01',
+      provider: 'google',
+      photoData: '',
+      bannerData: '',
+      profileVisibility: 'everyone',
+      allowedViewerUids: [],
+      maxProfileViewers: 0,
+      online: true,
+      showOnlineStatus: true,
+      verified: false,
+      accountStatus: 'active',
+      updatedAt: pastDate(),
+    }, { merge: true })
+  );
+
+  await assertSucceeds(
+    aliceDb.collection('users').doc('uid_alice').collection('contacts').doc('c_bob').set({
+      contactId: 'c_bob',
+      userId: 'uid_alice',
+      peerUid: 'uid_bob',
+      username: 'bob',
+      name: 'Bob',
+      updatedAtMs: Date.now(),
+      updatedAt: pastDate(),
+    }, { merge: true })
+  );
+
+  await assertSucceeds(aliceDb.collection('users').doc('uid_alice').get());
+  await assertSucceeds(aliceDb.collection('users').doc('uid_alice').collection('contacts').get());
+
+  await assertFails(bobDb.collection('users').doc('uid_alice').get());
+  await assertFails(bobDb.collection('users').doc('uid_alice').collection('contacts').get());
+  await assertFails(
+    bobDb.collection('users').doc('uid_alice').collection('contacts').doc('c_hack').set({
+      contactId: 'c_hack',
+      userId: 'uid_alice',
+      name: 'Hack',
+      updatedAtMs: Date.now(),
+      updatedAt: pastDate(),
+    })
+  );
+});
+
+test('two-participant messaging enforces membership, receipt transitions, permanent delete, and denies third parties', async () => {
+  const aliceDb = testEnv.authenticatedContext('uid_alice').firestore();
+  const bobDb = testEnv.authenticatedContext('uid_bob').firestore();
+  const malloryDb = testEnv.authenticatedContext('uid_mallory').firestore();
+
+  const chatId = 'dm_uid_alice__uid_bob';
+  const msgId = 'm_001';
+
+  await assertSucceeds(
+    aliceDb.collection('chats').doc(chatId)
+      .set(buildChatSummaryPayload(chatId, 'uid_alice', 'uid_bob', msgId), { merge: true })
+  );
+
+  await assertSucceeds(
+    aliceDb.collection('chats').doc(chatId).collection('messages').doc(msgId)
+      .set(buildMessagePayload('uid_alice', 'uid_bob', { isOneSeen: true }))
+  );
+
+  // Third party cannot read msg, run unfiltered list, or list another participant's messages
+  await assertFails(malloryDb.collection('chats').doc(chatId).collection('messages').doc(msgId).get());
+  await assertFails(malloryDb.collection('chats').doc(chatId).collection('messages').get());
+  await assertFails(
+    malloryDb.collection('chats').doc(chatId).collection('messages')
+      .where('participantUids', 'array-contains', 'uid_alice').limit(100).get()
+  );
+  // Querying with Mallory's own UID leaks zero messages from Alice & Bob
+  const malloryMsgs = await assertSucceeds(
+    malloryDb.collection('chats').doc(chatId).collection('messages')
+      .where('participantUids', 'array-contains', 'uid_mallory').limit(100).get()
+  );
+  assert.equal(malloryMsgs.size, 0);
+
+  // Bob lists his messages using exact app query and gets the message
+  const bobMsgs = await assertSucceeds(
+    bobDb.collection('chats').doc(chatId).collection('messages')
+      .where('participantUids', 'array-contains', 'uid_bob').limit(500).get()
+  );
+  assert.equal(bobMsgs.size, 1);
+  assert.equal(bobMsgs.docs[0].data().text, 'Hello Neon!');
+
+  // Bob marks delivered/read and opened
+  await assertSucceeds(
+    bobDb.collection('chats').doc(chatId).collection('messages').doc(msgId).update({
+      receiptStatus: 'read',
+      isOpened: true,
+      updatedAt: pastDate(200),
+    })
+  );
+
+  // Neither participant can tamper message text on update
+  await assertFails(
+    bobDb.collection('chats').doc(chatId).collection('messages').doc(msgId).update({
+      text: 'Tampered',
+      updatedAt: pastDate(100),
+    })
+  );
+
+  // Mallory cannot delete message
+  await assertFails(malloryDb.collection('chats').doc(chatId).collection('messages').doc(msgId).delete());
+
+  // Participant Alice can permanently delete message
+  await assertSucceeds(aliceDb.collection('chats').doc(chatId).collection('messages').doc(msgId).delete());
+  const afterDelete = await assertSucceeds(
+    bobDb.collection('chats').doc(chatId).collection('messages')
+      .where('participantUids', 'array-contains', 'uid_bob').limit(500).get()
+  );
+  assert.equal(afterDelete.size, 0);
+});
+
+test('stories allow author create/delete and signed-in viewer engagement updates without content tampering', async () => {
+  const aliceDb = testEnv.authenticatedContext('uid_alice').firestore();
+  const bobDb = testEnv.authenticatedContext('uid_bob').firestore();
+
+  await assertSucceeds(aliceDb.collection('stories').doc('st_1').set(buildStoryPayload('uid_alice')));
+
+  await assertSucceeds(
+    bobDb.collection('stories').doc('st_1').update({
+      viewedByUids: ['uid_bob'],
+      likedByUids: ['uid_bob'],
+      updatedAt: pastDate(200),
+    })
+  );
+
+  // Viewer cannot edit caption
+  await assertFails(
+    bobDb.collection('stories').doc('st_1').update({
+      caption: 'Hacked',
+      updatedAt: pastDate(100),
+    })
+  );
+
+  // Viewer cannot delete Alice's story
+  await assertFails(bobDb.collection('stories').doc('st_1').delete());
+
+  // Author can delete own story
+  await assertSucceeds(aliceDb.collection('stories').doc('st_1').delete());
+});
+
+test('viewer creates and increments profile/chat view event and owner lists & marks seen', async () => {
+  const ownerDb = testEnv.authenticatedContext('uid_owner').firestore();
+  const viewerDb = testEnv.authenticatedContext('uid_viewer').firestore();
+  const intruderDb = testEnv.authenticatedContext('uid_intruder').firestore();
+
+  await assertSucceeds(
+    viewerDb.collection('users').doc('uid_owner').collection('profile_chat_views').doc('uid_viewer')
+      .set(buildViewPayload('uid_owner', 'uid_viewer', { createdAt: pastDate(2000), updatedAt: pastDate(2000) }))
+  );
+
+  const listQuery = ownerDb.collection('users').doc('uid_owner')
+    .collection('profile_chat_views').orderBy('viewedAtMs', 'desc');
+  const snap = await assertSucceeds(listQuery.get());
   assert.equal(snap.size, 1);
   assert.equal(snap.docs[0].data().seenByOwner, false);
   assert.equal(snap.docs[0].data().viewCount, 1);
 
-  // Owner marks view as seen
   await assertSucceeds(
-    updateDoc(doc(ownerDb, 'users', 'uid_owner', 'profile_chat_views', 'uid_viewer'), {
+    ownerDb.collection('users').doc('uid_owner').collection('profile_chat_views').doc('uid_viewer').update({
       seenByOwner: true,
-      updatedAt: serverTimestamp(),
+      updatedAt: pastDate(1000),
     })
   );
 
-  // Viewer subsequently opens chat -> increments viewCount, combines to 'both', resets seenByOwner = false
   await assertSucceeds(
-    updateDoc(doc(viewerDb, 'users', 'uid_owner', 'profile_chat_views', 'uid_viewer'), {
+    viewerDb.collection('users').doc('uid_owner').collection('profile_chat_views').doc('uid_viewer').update({
       viewerAppUserId: 'app_uid_viewer',
       viewerName: 'Ali Khan',
       viewerUsername: 'ali_khan',
@@ -154,80 +391,65 @@ test('viewer creates and increments profile/chat view event and owner lists & ma
       viewedProfilePicture: true,
       openedChat: true,
       seenByOwner: false,
-      viewCount: increment(1),
+      viewCount: 2,
       viewedAtMs: Date.now() + 100,
-      updatedAt: serverTimestamp(),
+      updatedAt: pastDate(500),
     })
   );
 
-  const afterOwnerSnap = await assertSucceeds(getDocs(listQuery));
+  const afterOwnerSnap = await assertSucceeds(listQuery.get());
   assert.equal(afterOwnerSnap.docs[0].data().viewCount, 2);
   assert.equal(afterOwnerSnap.docs[0].data().seenByOwner, false);
   assert.equal(afterOwnerSnap.docs[0].data().viewType, 'both');
 
-  // Intruder cannot list owner's viewers or read viewer's record
-  await assertFails(getDocs(listQuery));
-  await assertFails(getDoc(doc(intruderDb, 'users', 'uid_owner', 'profile_chat_views', 'uid_viewer')));
+  await assertFails(
+    intruderDb.collection('users').doc('uid_owner').collection('profile_chat_views')
+      .orderBy('viewedAtMs', 'desc').get()
+  );
+  await assertFails(
+    intruderDb.collection('users').doc('uid_owner').collection('profile_chat_views').doc('uid_viewer').get()
+  );
 });
 
 test('security rules reject negative validation cases', async () => {
-  const ownerDb = testEnv.authenticatedContext('uid_owner').firestore(DATABASE_ID);
-  const viewerDb = testEnv.authenticatedContext('uid_viewer').firestore(DATABASE_ID);
+  const ownerDb = testEnv.authenticatedContext('uid_owner').firestore();
+  const viewerDb = testEnv.authenticatedContext('uid_viewer').firestore();
 
-  // 1. Viewer cannot set seenByOwner=true on create
   await assertFails(
-    setDoc(
-      doc(viewerDb, 'users', 'uid_owner', 'profile_chat_views', 'uid_viewer'),
-      buildViewPayload('uid_owner', 'uid_viewer', { seenByOwner: true })
-    )
+    viewerDb.collection('users').doc('uid_owner').collection('profile_chat_views').doc('uid_viewer')
+      .set(buildViewPayload('uid_owner', 'uid_viewer', { seenByOwner: true }))
   );
 
-  // 2. Owner cannot create self-view or impersonate viewer
   await assertFails(
-    setDoc(
-      doc(ownerDb, 'users', 'uid_owner', 'profile_chat_views', 'uid_owner'),
-      buildViewPayload('uid_owner', 'uid_owner')
-    )
+    ownerDb.collection('users').doc('uid_owner').collection('profile_chat_views').doc('uid_owner')
+      .set(buildViewPayload('uid_owner', 'uid_owner'))
   );
 
-  // 3. Reject extra 'id' field from @DocumentId leakage
   await assertFails(
-    setDoc(
-      doc(viewerDb, 'users', 'uid_owner', 'profile_chat_views', 'uid_viewer'),
-      buildViewPayload('uid_owner', 'uid_viewer', { id: 'uid_viewer' })
-    )
+    viewerDb.collection('users').doc('uid_owner').collection('profile_chat_views').doc('uid_viewer')
+      .set(buildViewPayload('uid_owner', 'uid_viewer', { id: 'uid_viewer' }))
   );
 
-  // 4. Reject oversized viewerPhotoData (>150000 chars)
   await assertFails(
-    setDoc(
-      doc(viewerDb, 'users', 'uid_owner', 'profile_chat_views', 'uid_viewer'),
-      buildViewPayload('uid_owner', 'uid_viewer', { viewerPhotoData: 'a'.repeat(150001) })
-    )
+    viewerDb.collection('users').doc('uid_owner').collection('profile_chat_views').doc('uid_viewer')
+      .set(buildViewPayload('uid_owner', 'uid_viewer', { viewerPhotoData: 'a'.repeat(350001) }))
   );
 
-  // 5. Reject future timestamp
   await assertFails(
-    setDoc(
-      doc(viewerDb, 'users', 'uid_owner', 'profile_chat_views', 'uid_viewer'),
-      buildViewPayload('uid_owner', 'uid_viewer', { createdAt: new Date(Date.now() + 3600_000) })
-    )
+    viewerDb.collection('users').doc('uid_owner').collection('profile_chat_views').doc('uid_viewer')
+      .set(buildViewPayload('uid_owner', 'uid_viewer', { createdAt: new Date(Date.now() + 3600_000) }))
   );
 
-  // Seed valid doc first
   await assertSucceeds(
-    setDoc(
-      doc(viewerDb, 'users', 'uid_owner', 'profile_chat_views', 'uid_viewer'),
-      buildViewPayload('uid_owner', 'uid_viewer')
-    )
+    viewerDb.collection('users').doc('uid_owner').collection('profile_chat_views').doc('uid_viewer')
+      .set(buildViewPayload('uid_owner', 'uid_viewer'))
   );
 
-  // 6. Owner cannot forge viewerName or viewCount when updating seenByOwner
   await assertFails(
-    updateDoc(doc(ownerDb, 'users', 'uid_owner', 'profile_chat_views', 'uid_viewer'), {
+    ownerDb.collection('users').doc('uid_owner').collection('profile_chat_views').doc('uid_viewer').update({
       seenByOwner: true,
       viewerName: 'Forged Name',
-      updatedAt: serverTimestamp(),
+      updatedAt: pastDate(100),
     })
   );
 });

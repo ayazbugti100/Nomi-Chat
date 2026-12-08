@@ -56,6 +56,7 @@ class NomiChatRepository(
 ) : NomiDataSource {
 
     private val viewTrackerRepo = FirestoreViewTrackerRepository(context.applicationContext)
+    private val messagingRepo = FirestoreMessagingRepository(context.applicationContext)
 
     constructor(
         context: Context,
@@ -218,8 +219,21 @@ class NomiChatRepository(
         }
     }
 
-    override suspend fun publishPublicHandle(userId: String, username: String, displayName: String, photoData: String?) =
-        viewTrackerRepo.publishPublicHandle(userId, username, displayName, photoData)
+    override suspend fun publishPublicHandle(userId: String, username: String, displayName: String, photoData: String?) {
+        val snap = store.getAccountSnapshot(userId)
+        viewTrackerRepo.publishPublicHandle(
+            userId = userId,
+            username = username,
+            displayName = displayName,
+            photoData = photoData,
+            bio = snap?.bio.orEmpty(),
+            bannerData = snap?.bannerData,
+            online = snap?.online ?: true,
+            showOnlineStatus = snap?.showOnlineStatus ?: true,
+            verified = snap?.verified ?: false,
+            accountStatus = snap?.accountStatus ?: "active"
+        )
+    }
 
     override suspend fun resolveUserByQrPayload(payload: String): DirectoryLookupResult? {
         val parsed = parseProfileLookupInput(payload) ?: return null
@@ -262,7 +276,16 @@ class NomiChatRepository(
 
     override val incomingAlerts: Flow<IncomingMessageAlert> = store.incomingAlerts
 
-    override fun observeConnectionState(): Flow<WsConnectionState> = wsManager.connectionState
+    override fun observeConnectionState(): Flow<WsConnectionState> = combine(
+        wsManager.connectionState,
+        messagingRepo.isCloudListenerActive
+    ) { wsState, cloudLive ->
+        if (cloudLive && messagingRepo.currentAuthUid != null && wsState == WsConnectionState.LOCAL_SYNC) {
+            WsConnectionState.CONNECTED
+        } else {
+            wsState
+        }
+    }
 
     override fun observePendingOutboxCount(): Flow<Int> = wsManager.pendingCount
 
@@ -373,6 +396,9 @@ class NomiChatRepository(
             val createdStory = store.getStoryById(storyId)
             val createdAtMs = createdStory?.createdAtMs ?: System.currentTimeMillis()
             val expiresAtMs = createdStory?.expiresAtMs ?: (createdAtMs + com.example.data.model.STORY_DURATION_MS)
+            if (createdStory != null && messagingRepo.currentAuthUid != null) {
+                messagingRepo.postStory(createdStory)
+            }
 
             wsManager.sendOrQueue(
                 eventType = WsEventType.STORY_POST,
@@ -412,6 +438,9 @@ class NomiChatRepository(
     override suspend fun recordStoryView(userId: String, storyId: String): Result<Unit> {
         val res = store.recordStoryView(userId, storyId)
         if (res.isSuccess && storyId.isNotBlank()) {
+            if (messagingRepo.currentAuthUid != null) {
+                messagingRepo.recordStoryView(storyId)
+            }
             val profile = store.getAccountSnapshot(userId)
             val handle = profile?.username?.ifBlank { resolveHandle(userId) } ?: resolveHandle(userId)
             val displayName = profile?.displayName?.ifBlank { handle } ?: handle
@@ -453,6 +482,9 @@ class NomiChatRepository(
     ): Result<Unit> {
         val res = store.reactToStory(userId, storyId, liked, reactionEmoji)
         if (res.isSuccess && storyId.isNotBlank()) {
+            if (messagingRepo.currentAuthUid != null) {
+                messagingRepo.reactToStory(storyId, liked)
+            }
             val profile = store.getAccountSnapshot(userId)
             val handle = profile?.username?.ifBlank { resolveHandle(userId) } ?: resolveHandle(userId)
             val story = store.getStoryById(storyId)
@@ -510,6 +542,9 @@ class NomiChatRepository(
     override suspend fun deleteStory(userId: String, storyId: String): Result<Unit> {
         val res = store.deleteStory(userId, storyId)
         if (res.isSuccess && storyId.isNotBlank()) {
+            if (messagingRepo.currentAuthUid != null) {
+                messagingRepo.deleteStory(storyId)
+            }
             val handle = resolveHandle(userId)
             wsManager.sendOrQueue(
                 eventType = WsEventType.STORY_DELETE,
@@ -548,9 +583,24 @@ class NomiChatRepository(
             if (existing.accountStatus == "banned" || existing.bannedByAdmin) {
                 return@runCatching UserSetupOutcome.Banned
             }
-            wsManager.attachSession(existing.userId.ifBlank { userId }, existing.username)
-            wsManager.requestBackendSync(existing.userId.ifBlank { userId })
-            viewTrackerRepo.publishPublicHandle(existing.userId.ifBlank { userId }, existing.username, existing.displayName, existing.photoData)
+            val effectiveUid = existing.userId.ifBlank { userId }
+            wsManager.attachSession(effectiveUid, existing.username)
+            wsManager.requestBackendSync(effectiveUid)
+            if (messagingRepo.currentAuthUid == effectiveUid) {
+                messagingRepo.saveUserProfile(effectiveUid, existing)
+            }
+            viewTrackerRepo.publishPublicHandle(
+                userId = effectiveUid,
+                username = existing.username,
+                displayName = existing.displayName,
+                photoData = existing.photoData,
+                bio = existing.bio,
+                bannerData = existing.bannerData,
+                online = existing.online,
+                showOnlineStatus = existing.showOnlineStatus,
+                verified = existing.verified,
+                accountStatus = existing.accountStatus
+            )
             return@runCatching UserSetupOutcome.Allowed
         }
 
@@ -631,7 +681,21 @@ class NomiChatRepository(
     private suspend fun emitProfileSnapshotToWs(userKey: String) {
         val profile = store.getAccountSnapshot(userKey) ?: return
         val uid = profile.userId.ifBlank { userKey }
-        viewTrackerRepo.publishPublicHandle(uid, profile.username, profile.displayName, profile.photoData)
+        if (messagingRepo.currentAuthUid == uid) {
+            messagingRepo.saveUserProfile(uid, profile)
+        }
+        viewTrackerRepo.publishPublicHandle(
+            userId = uid,
+            username = profile.username,
+            displayName = profile.displayName,
+            photoData = profile.photoData,
+            bio = profile.bio,
+            bannerData = profile.bannerData,
+            online = profile.online,
+            showOnlineStatus = profile.showOnlineStatus,
+            verified = profile.verified,
+            accountStatus = profile.accountStatus
+        )
         wsManager.sendOrQueue(
             eventType = WsEventType.PROFILE_UPDATE,
             userId = uid,
@@ -670,6 +734,7 @@ class NomiChatRepository(
             showOnlineStatus = showOnlineStatus
         )
         if (res.isSuccess) {
+            emitProfileSnapshotToWs(userId)
             val handle = resolveHandle(userId)
             wsManager.sendOrQueue(
                 eventType = WsEventType.PRIVACY_UPDATE,
@@ -764,6 +829,18 @@ class NomiChatRepository(
             smartAiEnabled = smartAiEnabled,
             appLockPinHash = appLockPinHash
         )
+        if (messagingRepo.currentAuthUid == userId) {
+            store.getAccountSnapshot(userId)?.let { snap ->
+                messagingRepo.saveUserProfile(
+                    uid = userId,
+                    profile = snap,
+                    themeModeOverride = themeMode?.name,
+                    notificationsOverride = notificationsEnabled,
+                    smartAiOverride = smartAiEnabled,
+                    appLockPinHashOverride = appLockPinHash
+                )
+            }
+        }
         wsManager.sendOrQueue(
             eventType = WsEventType.SETTINGS_SYNC,
             userId = userId,
@@ -795,15 +872,20 @@ class NomiChatRepository(
             val resolvedUid = (handleData["authUid"] as? String)?.takeIf { it.isNotBlank() }
                 ?: (handleData["userId"] as? String).orEmpty()
             val resolvedPhoto = (handleData["photoData"] as? String)?.takeIf { it.isNotBlank() }
+            val resolvedBanner = (handleData["bannerData"] as? String)?.takeIf { it.isNotBlank() }
+            val resolvedBio = (handleData["bio"] as? String).orEmpty()
+            val resolvedVerified = (handleData["verified"] as? Boolean) ?: false
+            val resolvedStatus = (handleData["accountStatus"] as? String).orEmpty().ifBlank { "active" }
             return Result.success(
                 DirectoryLookupResult(
                     username = resolvedHandle,
                     displayName = resolvedName,
                     ownerUid = resolvedUid,
-                    bio = "",
+                    bio = resolvedBio,
                     photoData = resolvedPhoto,
-                    verified = true,
-                    accountStatus = "active"
+                    bannerData = resolvedBanner,
+                    verified = resolvedVerified,
+                    accountStatus = resolvedStatus
                 )
             )
         }
@@ -833,6 +915,11 @@ class NomiChatRepository(
             peerBioOverride = peerBio
         )
         res.onSuccess { contactId ->
+            if (messagingRepo.currentAuthUid == userId) {
+                store.getThreadSnapshot(userId, contactId)?.let { thread ->
+                    messagingRepo.upsertContact(userId, thread)
+                }
+            }
             val selfSnap = store.getAccountSnapshot(userId)
             val selfHandle = selfSnap?.username?.takeIf { it.isNotBlank() } ?: resolveHandle(userId)
             val cleanTargetHandle = normalizeUsername(username)
@@ -936,9 +1023,49 @@ class NomiChatRepository(
                 val sentMsg = snapshot.sentMessage
                 val senderProfile = snapshot.senderProfile
                 val senderHandle = senderProfile.username.ifBlank { resolveHandle(userId) }
-                val peerUid = snapshot.peerUid.trim()
                 val peerUsername = snapshot.peerUsername.trim().removePrefix("@").lowercase()
+                var peerUid = snapshot.peerUid.trim()
+                if ((peerUid.isBlank() || peerUid.startsWith("gusr_")) &&
+                    peerUsername.isNotBlank() &&
+                    messagingRepo.currentAuthUid == userId
+                ) {
+                    val resolvedCloudUid = (viewTrackerRepo.resolvePublicHandle(peerUsername)?.get("authUid") as? String)
+                        ?.trim()
+                        .orEmpty()
+                    if (resolvedCloudUid.isNotBlank() && resolvedCloudUid != userId) {
+                        peerUid = resolvedCloudUid
+                    }
+                }
                 val peerTarget = peerUid.ifBlank { peerUsername }
+                val canonicalContactId = sentMsg.contactId.ifBlank { contactId }
+                val threadSnap = store.getThreadSnapshot(userId, canonicalContactId)
+                if (peerUid.isNotBlank() && messagingRepo.currentAuthUid == userId) {
+                    messagingRepo.sendMessage(
+                        senderUid = userId,
+                        peerUid = peerUid,
+                        messageId = sentMsg.id,
+                        senderUsername = senderHandle,
+                        senderDisplayName = senderProfile.displayName.ifBlank { senderHandle },
+                        senderPhotoData = senderProfile.photoData,
+                        senderContactId = canonicalContactId,
+                        text = sentMsg.text,
+                        messageType = sentMsg.messageType,
+                        mediaData = sentMsg.mediaData ?: mediaData,
+                        durationSec = sentMsg.durationSec,
+                        timeLabel = sentMsg.timeLabel,
+                        isOneSeen = sentMsg.isOneSeen,
+                        aiGenerated = sentMsg.aiGenerated,
+                        replyToText = sentMsg.replyToText ?: replyToText,
+                        replyToSender = sentMsg.replyToSender ?: replyToSender,
+                        replyToMessageId = sentMsg.replyToMessageId ?: replyToMessageId
+                    )
+                    if (threadSnap != null) {
+                        messagingRepo.upsertContact(
+                            userId,
+                            if (threadSnap.peerUid.isBlank()) threadSnap.copy(peerUid = peerUid) else threadSnap
+                        )
+                    }
+                }
                 val payload = JSONObject().apply {
                     put("senderUserId", userId)
                     put("senderUsername", senderHandle)
@@ -957,8 +1084,6 @@ class NomiChatRepository(
                         "roomId",
                         "chat_${listOf(userId, peerTarget).filter { it.isNotBlank() }.sorted().joinToString("_")}"
                     )
-                    val canonicalContactId = sentMsg.contactId.ifBlank { contactId }
-                    val threadSnap = store.getThreadSnapshot(userId, canonicalContactId)
                     put("senderContactId", canonicalContactId)
                     put("contactId", canonicalContactId)
                     put("threadType", threadSnap?.threadType ?: "chat")
@@ -1001,6 +1126,9 @@ class NomiChatRepository(
         val peerTarget = thread?.peerUid?.ifBlank { thread.username }.orEmpty()
         val readerHandle = resolveHandle(userId)
         val senderMsgId = msgSnapshot?.senderMessageId?.takeIf { it.isNotBlank() }
+        if (thread?.peerUid?.isNotBlank() == true && messagingRepo.currentAuthUid == userId) {
+            messagingRepo.markMessageOpened(userId, thread.peerUid, senderMsgId ?: messageId)
+        }
         wsManager.sendOrQueue(
             eventType = WsEventType.MESSAGE_OPENED,
             userId = userId,
@@ -1041,6 +1169,13 @@ class NomiChatRepository(
             val peerTarget = thread?.peerUid.orEmpty().ifBlank { thread?.username.orEmpty() }
             val senderMessageId = msgSnapshot?.senderMessageId.orEmpty().trim()
             val senderContactId = msgSnapshot?.senderContactId.orEmpty().trim()
+            if (thread?.peerUid?.isNotBlank() == true && messagingRepo.currentAuthUid == userId) {
+                messagingRepo.deleteMessagePermanently(
+                    selfUid = userId,
+                    peerUid = thread.peerUid,
+                    messageIds = listOfNotNull(messageId, senderMessageId.takeIf { it.isNotBlank() })
+                )
+            }
             val idsArray = JSONArray().apply {
                 put(messageId)
                 if (senderMessageId.isNotBlank() && senderMessageId != messageId) {
@@ -1276,6 +1411,11 @@ class NomiChatRepository(
 
         try {
             coroutineScope {
+                val cloudSyncJob = if (messagingRepo.currentAuthUid != null) {
+                    launch(Dispatchers.IO) {
+                        messagingRepo.startRealtimeSync(userId, store, activeContactIdProvider)
+                    }
+                } else null
                 val collectorJob = launch(start = CoroutineStart.UNDISPATCHED) {
                     wsManager.incomingEvents.collect { envelope ->
                         handleEnvelope(envelope)
@@ -1287,6 +1427,7 @@ class NomiChatRepository(
                 }
                 wsManager.attachSession(userId, initialHandle)
                 collectorJob.join()
+                cloudSyncJob?.cancel()
             }
         } catch (e: CancellationException) {
             throw e
@@ -1324,6 +1465,10 @@ class NomiChatRepository(
         val thread = store.getThreadSnapshot(userId, contactId)
         val res = store.markThreadRead(userId, contactId)
         if (res.isSuccess && thread != null && (thread.peerUid.isNotBlank() || thread.username.isNotBlank())) {
+            if (thread.peerUid.isNotBlank() && messagingRepo.currentAuthUid == userId) {
+                messagingRepo.markChatRead(userId, thread.peerUid)
+                messagingRepo.upsertContact(userId, thread.copy(unreadCount = 0L))
+            }
             val peerTarget = thread.peerUid.ifBlank { thread.username }
             val readerHandle = resolveHandle(userId)
             val lastIncomingMsg = store.getLastIncomingMessageSnapshot(userId, contactId)
@@ -1402,6 +1547,11 @@ class NomiChatRepository(
     }
 
     private suspend fun emitChatStateUpdate(userId: String, contactId: String, field: String, value: Any) {
+        if (messagingRepo.currentAuthUid == userId) {
+            store.getThreadSnapshot(userId, contactId)?.let { thread ->
+                messagingRepo.upsertContact(userId, thread)
+            }
+        }
         wsManager.sendOrQueue(
             eventType = WsEventType.CHAT_STATE_UPDATE,
             userId = userId,
@@ -1415,8 +1565,12 @@ class NomiChatRepository(
     }
 
     override suspend fun clearChatMessages(userId: String, contactId: String): Result<Unit> {
+        val thread = store.getThreadSnapshot(userId, contactId)
         val res = store.clearChatMessages(userId, contactId)
         if (res.isSuccess) {
+            if (thread?.peerUid?.isNotBlank() == true && messagingRepo.currentAuthUid == userId) {
+                messagingRepo.clearChatMessages(userId, thread.peerUid)
+            }
             wsManager.sendOrQueue(
                 eventType = WsEventType.CHAT_CLEAR,
                 userId = userId,
@@ -1439,8 +1593,15 @@ class NomiChatRepository(
     }
 
     override suspend fun deleteChatPermanently(userId: String, contactId: String): Result<Unit> {
+        val thread = store.getThreadSnapshot(userId, contactId)
         val res = store.deleteChatPermanently(userId, contactId)
         if (res.isSuccess) {
+            if (messagingRepo.currentAuthUid == userId) {
+                messagingRepo.deleteContact(userId, contactId)
+                if (thread?.peerUid?.isNotBlank() == true) {
+                    messagingRepo.clearChatMessages(userId, thread.peerUid)
+                }
+            }
             wsManager.sendOrQueue(
                 eventType = WsEventType.CHAT_DELETE,
                 userId = userId,
@@ -2112,14 +2273,17 @@ class NomiChatRepository(
             email: String,
             emailVerified: Boolean,
             preferredUsername: String = "",
-            preferredDob: String = "2000-01-01"
+            preferredDob: String = "2000-01-01",
+            legacyUid: String = "",
+            messagingRepo: FirestoreMessagingRepository? = null
         ): UsernameAuthResult {
-            // Step 1: Check whether this Google account already exists locally or on the remote backend
+            // Step 1: Check whether this Google account already exists locally or in Cloud Firestore / WebSocket
             val existingLocalOutcome = store.signInExistingGoogleAccount(
                 uid = uid,
                 displayName = displayName,
                 email = email,
-                emailVerified = emailVerified
+                emailVerified = emailVerified,
+                legacyUid = legacyUid
             )
             if (existingLocalOutcome is UsernameAuthResult.Banned) {
                 return existingLocalOutcome
@@ -2129,8 +2293,44 @@ class NomiChatRepository(
             var baseOutcome: UsernameAuthResult? = existingLocalOutcome
             var activeLookupKey: String? = (existingLocalOutcome as? UsernameAuthResult.Success)?.userId
 
-            // If not found locally, check remote WebSocket backend before creating a new user profile
-            if (existingLocalOutcome == null && wsManager?.hasRemoteEndpoint() == true) {
+            // Check Cloud Firestore profile if authenticated under this UID
+            if (messagingRepo?.currentAuthUid == uid && baseOutcome !is UsernameAuthResult.Banned) {
+                val cloudSnap = messagingRepo.fetchUserProfile(uid)
+                if (cloudSnap != null) {
+                    val cloudRestored = store.restoreOrMergeCloudUserProfile(
+                        uid = uid,
+                        displayName = cloudSnap.displayName.ifBlank { displayName },
+                        username = cloudSnap.username.ifBlank { preferredUsername },
+                        email = cloudSnap.email.ifBlank { email },
+                        bio = cloudSnap.bio,
+                        dob = cloudSnap.dob,
+                        photoData = cloudSnap.photoData,
+                        bannerData = cloudSnap.bannerData,
+                        profileVisibility = cloudSnap.profileVisibility,
+                        allowedViewerUids = cloudSnap.allowedViewerUids,
+                        maxProfileViewers = cloudSnap.maxProfileViewers,
+                        online = cloudSnap.online,
+                        showOnlineStatus = cloudSnap.showOnlineStatus,
+                        verified = cloudSnap.verified || (emailVerified && isAdminEmail(email)),
+                        accountStatus = cloudSnap.accountStatus,
+                        themeMode = cloudSnap.themeMode,
+                        notificationsEnabled = cloudSnap.notificationsEnabled,
+                        smartAiEnabled = cloudSnap.smartAiEnabled,
+                        appLockPinHash = cloudSnap.appLockPinHash
+                    )
+                    if (cloudRestored is UsernameAuthResult.Banned) {
+                        return cloudRestored
+                    }
+                    if (cloudRestored is UsernameAuthResult.Success) {
+                        baseOutcome = cloudRestored
+                        activeLookupKey = cloudRestored.userId
+                        isNewUserFlow = false
+                    }
+                }
+            }
+
+            // If not found locally or in Firestore, check optional remote WebSocket backend before creating a new user profile
+            if (baseOutcome == null && wsManager?.hasRemoteEndpoint() == true) {
                 val lookupPayload = JSONObject().apply {
                     put("userId", uid)
                     put("displayName", displayName)
@@ -2215,7 +2415,8 @@ class NomiChatRepository(
                     email = email,
                     emailVerified = emailVerified,
                     preferredUsername = preferredUsername,
-                    preferredDob = preferredDob
+                    preferredDob = preferredDob,
+                    legacyUid = legacyUid
                 )
             }
 
@@ -2269,6 +2470,10 @@ class NomiChatRepository(
                 val resolvedDob = snap?.dob?.ifBlank { resolvedOutcome.dob } ?: resolvedOutcome.dob
                 val resolvedEmail = snap?.email?.ifBlank { email } ?: email
                 val resolvedVerified = (snap?.verified == true) || (emailVerified && isAdminEmail(resolvedEmail))
+
+                if (messagingRepo?.currentAuthUid == resolvedUserId && snap != null) {
+                    messagingRepo.saveUserProfile(resolvedUserId, snap)
+                }
 
                 wsManager?.attachSession(resolvedUserId, resolvedHandle, forceReconnect = true)
                 if (isNewUserFlow) {
