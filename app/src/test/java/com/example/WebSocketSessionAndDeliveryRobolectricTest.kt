@@ -522,7 +522,7 @@ class WebSocketSessionAndDeliveryRobolectricTest {
 
         awaitCondition(
             timeoutMs = 3_000L,
-            label = "sentClients=$sentToClients ws=${wsManager.connectionState.value} observed=$observedWsEvents storeMsgs=${runCatching { store.observeMessages(alice.userId, contactId).first().map { it.text } }.getOrNull()} vmMsgs=${vm.activeMessagesState.value}"
+            label = "sentClients=$sentToClients ws=${wsManager.connectionState.value} dbg=${testServer.debugLog} observed=$observedWsEvents storeMsgs=${runCatching { store.observeMessages(alice.userId, contactId).first().map { it.text } }.getOrNull()} vmMsgs=${vm.activeMessagesState.value}"
         ) {
             val state = vm.activeMessagesState.value as? com.example.data.model.UiState.Success
             state?.data?.any { it.sender == "them" && it.text == "Reply while open" } == true &&
@@ -705,16 +705,20 @@ class WebSocketSessionAndDeliveryRobolectricTest {
                 while (running.get()) {
                     val client = runCatching { serverSocket.accept() }.getOrNull() ?: break
                     val session = ClientSession(client, client.getOutputStream())
+                    debugLog.add("accept port=${client.port}")
                     clients.add(session)
                     handleClient(session)
                 }
             }
         }
 
+        val debugLog = CopyOnWriteArrayList<String>()
+
         fun broadcastTextToLatestClient(text: String): Int {
             val openClients = clients.filter { !it.socket.isClosed }
             val latest = openClients.lastOrNull() ?: return 0
-            latest.readyLatch.await(2, TimeUnit.SECONDS)
+            val awaited = latest.readyLatch.await(2, TimeUnit.SECONDS)
+            debugLog.add("bcast clients=${clients.size} open=${openClients.size} port=${latest.socket.port} latch=$awaited closed=${latest.socket.isClosed}")
             synchronized(latest.out) {
                 writeTextFrame(latest.out, text)
             }
@@ -765,6 +769,7 @@ class WebSocketSessionAndDeliveryRobolectricTest {
                     while (running.get() && !session.socket.isClosed) {
                         val frame = readFrame(input) ?: break
                         if (frame.opcode == 0x8) { // close
+                            debugLog.add("closeFrame port=${session.socket.port}")
                             break
                         } else if (frame.opcode == 0x9) { // ping -> pong
                             synchronized(session.out) {
@@ -773,10 +778,16 @@ class WebSocketSessionAndDeliveryRobolectricTest {
                             }
                         } else if (frame.opcode == 0x1 || frame.opcode == 0x2) {
                             val text = frame.payload.toString(Charsets.UTF_8)
-                            runCatching { JSONObject(text) }.getOrNull()?.let { receivedFrames.add(it) }
+                            runCatching { JSONObject(text) }.getOrNull()?.let {
+                                receivedFrames.add(it)
+                                debugLog.add("rx:${it.optString("type")}:${session.socket.port}")
+                            }
                         }
                     }
+                }.onFailure { err ->
+                    debugLog.add("err port=${session.socket.port} ${err.javaClass.simpleName}:${err.message}")
                 }
+                debugLog.add("exit port=${session.socket.port}")
                 clients.remove(session)
                 runCatching { session.socket.close() }
             }

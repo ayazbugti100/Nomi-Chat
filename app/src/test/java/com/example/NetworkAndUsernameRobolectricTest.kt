@@ -99,6 +99,16 @@ class NetworkAndUsernameRobolectricTest {
         }
     }
 
+    private suspend fun kotlinx.coroutines.test.TestScope.awaitAsync(predicate: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + 3_000L
+        do {
+            advanceUntilIdle()
+            if (predicate()) return
+            Thread.sleep(20L)
+        } while (System.currentTimeMillis() < deadline)
+        advanceUntilIdle()
+    }
+
     @Test
     fun networkObserver_detectsWifiMobileDataAndOffline() = runTest(testDispatcher) {
         // Wi-Fi connected and validated
@@ -222,13 +232,13 @@ class NetworkAndUsernameRobolectricTest {
         // Attempt to change to an already-taken username
         var closedDialog = false
         vm.updateProfileField(username = "other_u", onSuccess = { closedDialog = true })
-        advanceUntilIdle()
+        awaitAsync { vm.profileSaveError.value != null || closedDialog }
         assertFalse(closedDialog)
         assertEquals("This username is already taken / already added.", vm.profileSaveError.value)
 
         // Change to a brand new username succeeds
         vm.updateProfileField(username = "nomi_new", onSuccess = { closedDialog = true })
-        advanceUntilIdle()
+        awaitAsync { closedDialog || vm.profileSaveError.value != null }
         assertTrue(closedDialog)
         assertEquals(null, vm.profileSaveError.value)
 
@@ -242,7 +252,7 @@ class NetworkAndUsernameRobolectricTest {
         )
         advanceUntilIdle()
         otherVm.findUserByUsername("@nomi_old")
-        advanceUntilIdle()
+        awaitAsync { otherVm.usernameSearchState.value is UsernameSearchState.NotFound || otherVm.usernameSearchState.value is UsernameSearchState.Found }
         val searchState = otherVm.usernameSearchState.value
         assertTrue(searchState is UsernameSearchState.NotFound)
         assertEquals("Account Not Found", (searchState as UsernameSearchState.NotFound).message)
@@ -258,7 +268,7 @@ class NetworkAndUsernameRobolectricTest {
         advanceUntilIdle()
         var switchedBack = false
         updatedVm.updateProfileField(username = "nomi_old", onSuccess = { switchedBack = true })
-        advanceUntilIdle()
+        awaitAsync { switchedBack || updatedVm.profileSaveError.value != null }
         assertTrue(switchedBack)
         assertEquals(null, updatedVm.profileSaveError.value)
         val reclaimed = store.lookupUserByUsername("@nomi_old").getOrNull()
@@ -362,12 +372,12 @@ class NetworkAndUsernameRobolectricTest {
 
         // 2. Searching or adding changed/previous username -> "Account Not Found", zero chats added
         vm.findUserByUsername("@target_old")
-        advanceUntilIdle()
+        awaitAsync { vm.usernameSearchState.value is UsernameSearchState.NotFound || vm.usernameSearchState.value is UsernameSearchState.Found }
         assertTrue(vm.usernameSearchState.value is UsernameSearchState.NotFound)
         assertEquals("Account Not Found", (vm.usernameSearchState.value as UsernameSearchState.NotFound).message)
 
         vm.addDirectChatByUsername("@target_old", onSuccess = { addSucceeded = true })
-        advanceUntilIdle()
+        awaitAsync { addSucceeded || (vm.usernameSearchState.value !is UsernameSearchState.Loading) }
         assertFalse(addSucceeded)
         assertTrue(vm.usernameSearchState.value is UsernameSearchState.NotFound)
         assertEquals("Account Not Found", (vm.usernameSearchState.value as UsernameSearchState.NotFound).message)
@@ -375,7 +385,7 @@ class NetworkAndUsernameRobolectricTest {
 
         // 3. Valid active username -> accepted and chat added
         vm.addDirectChatByUsername("@target_active", onSuccess = { addSucceeded = true })
-        advanceUntilIdle()
+        awaitAsync { addSucceeded || (vm.usernameSearchState.value is UsernameSearchState.NotFound) }
         assertTrue(addSucceeded)
         assertEquals("Username added successfully.", vm.popupMessage.value)
         val contacts = store.observeContacts("searcher_net").first()
@@ -385,7 +395,7 @@ class NetworkAndUsernameRobolectricTest {
         // 6. Attempting to add the same username again -> "This username is already added. You cannot add it again."
         var addAgainSucceeded = false
         vm.addDirectChatByUsername("@target_active", onSuccess = { addAgainSucceeded = true })
-        advanceUntilIdle()
+        awaitAsync { addAgainSucceeded || (vm.usernameSearchState.value is UsernameSearchState.NotFound) }
         assertFalse(addAgainSucceeded)
         assertTrue(vm.usernameSearchState.value is UsernameSearchState.NotFound)
         assertEquals(
@@ -401,17 +411,16 @@ class NetworkAndUsernameRobolectricTest {
 
         // 8. Banned account -> can still appear/be added by username, but opening chat remains blocked
         store.signUpUser("Banned User", "banned_user", "2000-01-01", "pass123", "pass123")
-        val usersFile = File(context.filesDir, "nomi_auth_users.json")
-        usersFile.writeText(usersFile.readText().replace("\"username\":\"banned_user\",\"accountStatus\":\"active\"", "\"username\":\"banned_user\",\"accountStatus\":\"banned\""))
+        store.setAccountBanState("", "banned_user", true).getOrThrow()
         vm.findUserByUsername("@banned_user")
-        advanceUntilIdle()
+        awaitAsync { vm.usernameSearchState.value is UsernameSearchState.Found || vm.usernameSearchState.value is UsernameSearchState.NotFound }
         assertTrue(vm.usernameSearchState.value is UsernameSearchState.Found)
         val foundBanned = (vm.usernameSearchState.value as UsernameSearchState.Found).result
         assertTrue(foundBanned.isBanned)
 
         var addedBanned = false
         vm.addDirectChatByUsername("@banned_user", onSuccess = { addedBanned = true })
-        advanceUntilIdle()
+        awaitAsync { addedBanned || (vm.usernameSearchState.value is UsernameSearchState.NotFound) }
         assertTrue(addedBanned)
 
         val updatedContacts = store.observeContacts("searcher_net").first()
@@ -419,7 +428,7 @@ class NetworkAndUsernameRobolectricTest {
         assertTrue(bannedThread != null && bannedThread.isBanned)
 
         vm.openConversation(bannedThread!!.id)
-        advanceUntilIdle()
+        awaitAsync { vm.popupMessage.value != null }
         assertEquals(null, vm.activeContact.value)
         assertEquals("This account is banned.", vm.popupMessage.value)
     }

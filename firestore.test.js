@@ -104,6 +104,8 @@ function buildMessagePayload(senderUid, peerUid, overrides = {}) {
     senderDisplayName: 'Sender',
     senderPhotoData: '',
     senderContactId: 'c_1',
+    recipientUsername: peerUid,
+    recipientDisplayName: 'Peer User',
     text: 'Hello Neon!',
     messageType: 'text',
     mediaData: '',
@@ -139,6 +141,7 @@ function buildStoryPayload(authorUid, overrides = {}) {
     overlayText: '',
     overlayColorHex: 0xFFFFFFFF,
     overlayYFraction: 0.5,
+    overlayXFraction: 0.5,
     stickersJson: '',
     drawingJson: '',
     cropMode: 'crop',
@@ -328,11 +331,30 @@ test('two-participant messaging enforces membership, receipt transitions, perman
   assert.equal(afterDelete.size, 0);
 });
 
-test('stories allow author create/delete and signed-in viewer engagement updates without content tampering', async () => {
+test('stories allow author create/delete, text and large video stories, 2D overlays, and signed-in viewer engagement updates', async () => {
   const aliceDb = testEnv.authenticatedContext('uid_alice').firestore();
   const bobDb = testEnv.authenticatedContext('uid_bob').firestore();
 
   await assertSucceeds(aliceDb.collection('stories').doc('st_1').set(buildStoryPayload('uid_alice')));
+  await assertSucceeds(
+    aliceDb.collection('stories').doc('st_text').set(
+      buildStoryPayload('uid_alice', {
+        mediaType: 'text',
+        mediaData: '',
+        overlayText: 'Floating Top Left',
+        overlayXFraction: 0.2,
+        overlayYFraction: 0.18,
+      })
+    )
+  );
+  await assertSucceeds(
+    aliceDb.collection('stories').doc('st_video').set(
+      buildStoryPayload('uid_alice', {
+        mediaType: 'video',
+        mediaData: 'a'.repeat(900000),
+      })
+    )
+  );
 
   await assertSucceeds(
     bobDb.collection('stories').doc('st_1').update({

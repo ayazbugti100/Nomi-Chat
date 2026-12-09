@@ -1028,6 +1028,7 @@ class LocalAuthStore(val context: Context) {
         overlayText: String = "",
         overlayColorHex: Long = 0xFFFFFFFFL,
         overlayYFraction: Double = 0.5,
+        overlayXFraction: Double = 0.5,
         stickersJson: String = "",
         drawingJson: String = "",
         cropMode: String = "crop",
@@ -1075,6 +1076,7 @@ class LocalAuthStore(val context: Context) {
                     put("overlayText", overlayText.trim().take(140))
                     put("overlayColorHex", overlayColorHex)
                     put("overlayYFraction", overlayYFraction.coerceIn(0.0, 1.0))
+                    put("overlayXFraction", overlayXFraction.coerceIn(0.0, 1.0))
                     put("stickersJson", stickersJson.take(4000))
                     put("drawingJson", drawingJson.take(24000))
                     put("cropMode", cleanCrop)
@@ -3230,6 +3232,7 @@ class LocalAuthStore(val context: Context) {
             overlayText = obj.optString("overlayText", ""),
             overlayColorHex = obj.optLong("overlayColorHex", 0xFFFFFFFFL),
             overlayYFraction = obj.optDouble("overlayYFraction", 0.5),
+            overlayXFraction = obj.optDouble("overlayXFraction", 0.5),
             stickersJson = obj.optString("stickersJson", ""),
             drawingJson = obj.optString("drawingJson", ""),
             cropMode = obj.optString("cropMode", "crop"),
@@ -4045,6 +4048,21 @@ class LocalAuthStore(val context: Context) {
                 if (obj.optString("id") == effectiveContactId) return@withLock jsonToChatThread(obj)
             }
             null
+        }
+    }
+
+    suspend fun getContactsSnapshot(userKey: String): List<ChatThread> = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val root = readRootUnlocked()
+            val key = findAccountKeyByUsernameUnlocked(root, userKey) ?: return@withLock emptyList()
+            val acc = root.optJSONObject(key) ?: return@withLock emptyList()
+            val arr = acc.optJSONArray("contacts") ?: return@withLock emptyList()
+            val result = mutableListOf<ChatThread>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                result.add(jsonToChatThread(obj))
+            }
+            result
         }
     }
 
@@ -5345,6 +5363,7 @@ class LocalAuthStore(val context: Context) {
             storyObj.put("overlayText", payload.optString("overlayText", ""))
             storyObj.put("overlayColorHex", payload.optLong("overlayColorHex", 0xFFFFFFFFL))
             storyObj.put("overlayYFraction", payload.optDouble("overlayYFraction", 0.5))
+            storyObj.put("overlayXFraction", payload.optDouble("overlayXFraction", 0.5))
             storyObj.put("stickersJson", payload.optString("stickersJson", ""))
             storyObj.put("drawingJson", payload.optString("drawingJson", ""))
             storyObj.put("cropMode", payload.optString("cropMode", "crop"))
@@ -6462,6 +6481,7 @@ class LocalNomiRepository(private val store: LocalAuthStore) : NomiDataSource {
         overlayText: String,
         overlayColorHex: Long,
         overlayYFraction: Double,
+        overlayXFraction: Double,
         stickersJson: String,
         drawingJson: String,
         cropMode: String,
@@ -6476,6 +6496,7 @@ class LocalNomiRepository(private val store: LocalAuthStore) : NomiDataSource {
         overlayText = overlayText,
         overlayColorHex = overlayColorHex,
         overlayYFraction = overlayYFraction,
+        overlayXFraction = overlayXFraction,
         stickersJson = stickersJson,
         drawingJson = drawingJson,
         cropMode = cropMode,

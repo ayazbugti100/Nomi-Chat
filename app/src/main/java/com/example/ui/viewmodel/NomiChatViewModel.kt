@@ -1815,8 +1815,8 @@ class NomiChatViewModel(
             return
         }
         val myHandle = (profileState.value as? UiState.Success)?.data?.username.orEmpty()
+        _usernameSearchState.value = UsernameSearchState.Loading
         viewModelScope.launch {
-            _usernameSearchState.value = UsernameSearchState.Loading
             val existingContacts = (allContactsState.value as? UiState.Success)?.data.orEmpty()
             val existingThread = existingContacts.firstOrNull { c ->
                 c.threadType == "chat" && c.username.equals(clean, ignoreCase = true)
@@ -1838,8 +1838,11 @@ class NomiChatViewModel(
                         else -> UsernameSearchState.Found(found)
                     }
                 }
-                .onFailure { _ ->
-                    _usernameSearchState.value = UsernameSearchState.NotFound("Account Not Found")
+                .onFailure { err ->
+                    val errMsg = err.localizedMessage?.trim().orEmpty()
+                    _usernameSearchState.value = UsernameSearchState.NotFound(
+                        errMsg.ifBlank { "Account Not Found" }
+                    )
                 }
         }
     }
@@ -1868,16 +1871,23 @@ class NomiChatViewModel(
                 openConversation(existingThread.id)
                 return@launch
             }
-            val found = repository.lookupUserByUsername(clean, viewerUserId = currentUserId).getOrNull()
-                ?: parsed?.uid?.takeIf { it.isNotBlank() }?.let { uid ->
-                    com.example.data.model.DirectoryLookupResult(
-                        username = clean,
-                        displayName = clean,
-                        ownerUid = uid,
-                        verified = true,
-                        accountStatus = "active"
-                    )
-                }
+            val lookupResult = repository.lookupUserByUsername(clean, viewerUserId = currentUserId)
+            val found = if (lookupResult.isFailure) {
+                val errMsg = lookupResult.exceptionOrNull()?.localizedMessage?.trim().orEmpty()
+                _popupMessage.value = errMsg.ifBlank { "Account Not Found" }
+                return@launch
+            } else {
+                lookupResult.getOrNull()
+                    ?: parsed?.uid?.takeIf { it.isNotBlank() }?.let { uid ->
+                        com.example.data.model.DirectoryLookupResult(
+                            username = clean,
+                            displayName = clean,
+                            ownerUid = uid,
+                            verified = true,
+                            accountStatus = "active"
+                        )
+                    }
+            }
             if (found == null) {
                 _popupMessage.value = "Account Not Found"
                 return@launch
@@ -1929,8 +1939,8 @@ class NomiChatViewModel(
         val cachedFound = (_usernameSearchState.value as? UsernameSearchState.Found)?.result
             ?.takeIf { it.username.equals(clean, ignoreCase = true) }
         val myHandle = (profileState.value as? UiState.Success)?.data?.username.orEmpty()
+        _usernameSearchState.value = UsernameSearchState.Loading
         viewModelScope.launch {
-            _usernameSearchState.value = UsernameSearchState.Loading
             val existingContacts = (allContactsState.value as? UiState.Success)?.data.orEmpty()
             val existingThread = existingContacts.firstOrNull { c ->
                 c.threadType == "chat" && c.username.equals(clean, ignoreCase = true)
@@ -2256,6 +2266,7 @@ class NomiChatViewModel(
         overlayText: String = "",
         overlayColorHex: Long = 0xFFFFFFFFL,
         overlayYFraction: Float = 0.5f,
+        overlayXFraction: Float = 0.5f,
         stickersJson: String = "",
         drawingJson: String = "",
         cropMode: String = "crop",
@@ -2307,7 +2318,8 @@ class NomiChatViewModel(
                     musicTag = resolvedMusicTag,
                     overlayText = cleanOverlayText.take(180),
                     overlayColorHex = overlayColorHex,
-                    overlayYFraction = overlayYFraction.toDouble().coerceIn(0.12, 0.88),
+                    overlayYFraction = overlayYFraction.toDouble().coerceIn(0.08, 0.92),
+                    overlayXFraction = overlayXFraction.toDouble().coerceIn(0.08, 0.92),
                     stickersJson = stickersJson,
                     drawingJson = drawingJson,
                     cropMode = if (cropMode == "fit") "fit" else "crop",

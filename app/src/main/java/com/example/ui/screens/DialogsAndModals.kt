@@ -23,9 +23,11 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.AutoAwesome
@@ -341,7 +343,12 @@ fun AddContactDialog(
             )
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(
                         selected = !isGroup,
@@ -702,6 +709,25 @@ fun AddContactDialog(
                         else -> Unit
                     }
 
+                    if (!offlinePopupMessage.isNullOrBlank()) {
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("add_contact_offline_popup"),
+                            shape = RoundedCornerShape(12.dp),
+                            color = ErrorContainerLight,
+                            border = BorderStroke(1.dp, ErrorRed.copy(alpha = 0.45f))
+                        ) {
+                            Text(
+                                text = offlinePopupMessage,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = ErrorRed,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                            )
+                        }
+                    }
+
                     Text(
                         text = "Only accounts actually registered with that exact username can be added.",
                         style = MaterialTheme.typography.labelSmall,
@@ -799,24 +825,24 @@ fun AddContactDialog(
                             modifier = Modifier.testTag("add_group_handle_char_count")
                         )
                     }
-                }
 
-                if (!offlinePopupMessage.isNullOrBlank()) {
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("add_contact_offline_popup"),
-                        shape = RoundedCornerShape(12.dp),
-                        color = ErrorContainerLight,
-                        border = BorderStroke(1.dp, ErrorRed.copy(alpha = 0.45f))
-                    ) {
-                        Text(
-                            text = offlinePopupMessage,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = ErrorRed,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                        )
+                    if (!offlinePopupMessage.isNullOrBlank()) {
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("add_contact_offline_popup"),
+                            shape = RoundedCornerShape(12.dp),
+                            color = ErrorContainerLight,
+                            border = BorderStroke(1.dp, ErrorRed.copy(alpha = 0.45f))
+                        ) {
+                            Text(
+                                text = offlinePopupMessage,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = ErrorRed,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                            )
+                        }
                     }
                 }
             }

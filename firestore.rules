@@ -197,7 +197,8 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'senderUid', 'recipientUid', 'participantUids', 'senderUsername',
-          'senderDisplayName', 'senderPhotoData', 'senderContactId', 'text',
+          'senderDisplayName', 'senderPhotoData', 'senderContactId',
+          'recipientUsername', 'recipientDisplayName', 'text',
           'messageType', 'mediaData', 'durationSec', 'timeLabel',
           'receiptStatus', 'isOneSeen', 'isOpened', 'aiGenerated',
           'replyToText', 'replyToSender', 'replyToMessageId',
@@ -212,6 +213,8 @@ service cloud.firestore {
         && data.senderDisplayName is string && data.senderDisplayName.size() <= 80
         && data.senderPhotoData is string && data.senderPhotoData.size() <= 150000
         && data.senderContactId is string && data.senderContactId.size() <= 128
+        && (!('recipientUsername' in data) || (data.recipientUsername is string && data.recipientUsername.size() <= 60))
+        && (!('recipientDisplayName' in data) || (data.recipientDisplayName is string && data.recipientDisplayName.size() <= 80))
         && data.text is string && data.text.size() <= 4000
         && data.messageType is string && data.messageType in ['text', 'image', 'video', 'voice', 'audio', 'call', 'story_reply', 'gif']
         && data.mediaData is string && data.mediaData.size() <= 750000
@@ -252,23 +255,25 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'authorUid', 'userId', 'authorName', 'authorUsername', 'authorPhotoData',
           'mediaData', 'mediaType', 'caption', 'storyFont', 'musicTag',
-          'overlayText', 'overlayColorHex', 'overlayYFraction', 'stickersJson',
-          'drawingJson', 'cropMode', 'rotationDegrees', 'viewedByUids',
-          'likedByUids', 'createdAtMs', 'expiresAtMs', 'createdAt', 'updatedAt'
+          'overlayText', 'overlayColorHex', 'overlayYFraction', 'overlayXFraction',
+          'stickersJson', 'drawingJson', 'cropMode', 'rotationDegrees',
+          'viewedByUids', 'likedByUids', 'createdAtMs', 'expiresAtMs',
+          'createdAt', 'updatedAt'
         ])
         && data.authorUid is string && data.authorUid == request.auth.uid
         && data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128
         && data.authorName is string && data.authorName.size() <= 80
         && data.authorUsername is string && data.authorUsername.size() <= 60
         && data.authorPhotoData is string && data.authorPhotoData.size() <= 150000
-        && data.mediaData is string && data.mediaData.size() <= 750000
-        && data.mediaType is string && data.mediaType in ['image', 'video', 'audio']
+        && data.mediaData is string && data.mediaData.size() <= 950000
+        && data.mediaType is string && data.mediaType in ['image', 'video', 'audio', 'text']
         && data.caption is string && data.caption.size() <= 200
         && data.storyFont is string && data.storyFont.size() <= 40
         && data.musicTag is string && data.musicTag.size() <= 120
         && data.overlayText is string && data.overlayText.size() <= 200
         && data.overlayColorHex is int
         && data.overlayYFraction is number
+        && (!('overlayXFraction' in data) || data.overlayXFraction is number)
         && data.stickersJson is string && data.stickersJson.size() <= 15000
         && data.drawingJson is string && data.drawingJson.size() <= 30000
         && data.cropMode is string && data.cropMode.size() <= 24

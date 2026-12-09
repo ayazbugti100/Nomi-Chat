@@ -661,7 +661,10 @@ class NeonWebSocketManager private constructor(
                 pendingSyncEvents.addLast(envelope)
             }
         }
-        if (!_incomingEvents.tryEmit(envelope)) {
+        val subs = _incomingEvents.subscriptionCount.value
+        val ok = _incomingEvents.tryEmit(envelope)
+        System.err.println("DBG_WS emitIncomingImmediately type=${envelope.type} subs=$subs tryEmit=$ok activeCollectors=${activeSyncCollectors.get()}")
+        if (!ok) {
             scope.launch { _incomingEvents.emit(envelope) }
         }
     }
@@ -751,12 +754,16 @@ class NeonWebSocketManager private constructor(
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
+            System.err.println("DBG_WS onMessage same=${currentSocket === webSocket} detached=$isDetached uid=$activeUserId text=${text.take(80)}")
             if (currentSocket !== webSocket || isDetached || activeUserId.isBlank()) return
-            val envelope = WsEnvelope.fromJsonString(text) ?: return
+            val envelope = WsEnvelope.fromJsonString(text)
+            System.err.println("DBG_WS parsed=${envelope?.type}")
+            if (envelope == null) return
             emitIncomingImmediately(envelope)
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            System.err.println("DBG_WS onClosing same=${currentSocket === webSocket} code=$code reason=$reason")
             runCatching { webSocket.close(1000, null) }
             if (currentSocket === webSocket) {
                 currentSocket = null
@@ -768,6 +775,7 @@ class NeonWebSocketManager private constructor(
         }
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+            System.err.println("DBG_WS onClosed same=${currentSocket === webSocket} code=$code reason=$reason")
             if (currentSocket === webSocket) {
                 currentSocket = null
                 if (authenticatedSocket === webSocket) {
@@ -778,6 +786,7 @@ class NeonWebSocketManager private constructor(
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            System.err.println("DBG_WS onFailure same=${currentSocket === webSocket} err=${t.message}")
             Log.w(TAG, "WebSocket failure: ${t.message}")
             if (currentSocket === webSocket) {
                 currentSocket = null

@@ -37,6 +37,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -93,9 +94,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -146,8 +150,10 @@ import com.example.ui.theme.EmeraldDeep
 import com.example.ui.theme.EmeraldMid
 import com.example.ui.theme.MintOnlineGlow
 import com.example.ui.theme.toFontFamily
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.max
 import kotlin.math.min
@@ -201,13 +207,20 @@ fun StoryMediaRenderer(
     overlayText: String = "",
     overlayColorHex: Long = 0xFFFFFFFFL,
     overlayYFraction: Float = 0.5f,
+    overlayXFraction: Float = 0.5f,
     stickers: List<StoryStickerOverlay> = emptyList(),
     strokes: List<StoryDrawStroke> = emptyList(),
     activeStroke: StoryDrawStroke? = null,
     cropMode: String = "crop",
     rotationDegrees: Int = 0,
     interactiveOverlays: Boolean = false,
+    isVideoPaused: Boolean = false,
+    loopVideo: Boolean = true,
+    onVideoPrepared: (Long) -> Unit = {},
+    onVideoCompleted: () -> Unit = {},
     onOverlayYChange: (Float) -> Unit = {},
+    onOverlayPositionChange: (Float, Float) -> Unit = { _, y -> onOverlayYChange(y) },
+    onOverlayTap: () -> Unit = {},
     onStickerMove: (String, Float, Float) -> Unit = { _, _, _ -> },
     onStickerTap: (StoryStickerOverlay) -> Unit = {},
     modifier: Modifier = Modifier
@@ -215,6 +228,8 @@ fun StoryMediaRenderer(
     val context = LocalContext.current
     val resolvedFontFamily = remember(storyFont) { StoryFontStyle.fromKey(storyFont).toFontFamily() }
     val contentScale = if (cropMode == "fit") ContentScale.Fit else ContentScale.Crop
+    val expectRemoteVideo = localUri == null && (mediaType == "video" || mediaData.startsWith("data:video"))
+    val expectRemoteAudio = !expectRemoteVideo && localUri == null && (mediaType == "audio" || mediaData.startsWith("data:audio"))
 
     val imageModel = remember(localUri, mediaData, mediaType) {
         if (localUri == null &&
@@ -225,23 +240,43 @@ fun StoryMediaRenderer(
         } else null
     }
 
-    val videoTempFile = remember(mediaData, mediaType) {
-        if (localUri == null && (mediaType == "video" || mediaData.startsWith("data:video"))) {
+    val videoTempFile by produceState<File?>(
+        initialValue = if (expectRemoteVideo) {
+            File(context.cacheDir, "story_play_${mediaData.hashCode()}.mp4").takeIf { it.exists() && it.length() > 0L }
+        } else null,
+        key1 = mediaData,
+        key2 = localUri,
+        key3 = expectRemoteVideo
+    ) {
+        if (!expectRemoteVideo || mediaData.isBlank()) {
+            value = null
+            return@produceState
+        }
+        val targetFile = File(context.cacheDir, "story_play_${mediaData.hashCode()}.mp4")
+        if (targetFile.exists() && targetFile.length() > 0L) {
+            value = targetFile
+            return@produceState
+        }
+        value = withContext(Dispatchers.IO) {
             val b64 = mediaData.substringAfter("base64,", "")
             runCatching {
                 val bytes = Base64.decode(b64, Base64.DEFAULT)
                 if (bytes.isEmpty()) null
-                else File(context.cacheDir, "story_play_${mediaData.hashCode()}.mp4").apply {
-                    if (!exists() || length() != bytes.size.toLong()) {
-                        writeBytes(bytes)
+                else {
+                    val tmp = File(context.cacheDir, "story_play_${mediaData.hashCode()}.tmp")
+                    tmp.writeBytes(bytes)
+                    if (!tmp.renameTo(targetFile)) {
+                        targetFile.writeBytes(bytes)
+                        tmp.delete()
                     }
+                    targetFile
                 }
             }.getOrNull()
-        } else null
+        }
     }
 
-    val audioTempFile = remember(mediaData, mediaType) {
-        if (localUri == null && (mediaType == "audio" || mediaData.startsWith("data:audio"))) {
+    val audioTempFile by produceState<File?>(
+        initialValue = if (expectRemoteAudio) {
             val header = mediaData.substringBefore(";base64,", "")
             val ext = when {
                 header.contains("mpeg") || header.contains("mp3") -> "mp3"
@@ -249,21 +284,43 @@ fun StoryMediaRenderer(
                 header.contains("wav") -> "wav"
                 else -> "m4a"
             }
+            File(context.cacheDir, "story_audio_${mediaData.hashCode()}.$ext").takeIf { it.exists() && it.length() > 0L }
+        } else null,
+        key1 = mediaData,
+        key2 = localUri,
+        key3 = expectRemoteAudio
+    ) {
+        if (!expectRemoteAudio || mediaData.isBlank()) {
+            value = null
+            return@produceState
+        }
+        val header = mediaData.substringBefore(";base64,", "")
+        val ext = when {
+            header.contains("mpeg") || header.contains("mp3") -> "mp3"
+            header.contains("ogg") -> "ogg"
+            header.contains("wav") -> "wav"
+            else -> "m4a"
+        }
+        val targetFile = File(context.cacheDir, "story_audio_${mediaData.hashCode()}.$ext")
+        if (targetFile.exists() && targetFile.length() > 0L) {
+            value = targetFile
+            return@produceState
+        }
+        value = withContext(Dispatchers.IO) {
             val b64 = mediaData.substringAfter("base64,", "")
             runCatching {
                 val bytes = Base64.decode(b64, Base64.DEFAULT)
                 if (bytes.isEmpty()) null
-                else File(context.cacheDir, "story_audio_${mediaData.hashCode()}.$ext").apply {
-                    if (!exists() || length() != bytes.size.toLong()) {
-                        writeBytes(bytes)
-                    }
+                else {
+                    targetFile.writeBytes(bytes)
+                    targetFile
                 }
             }.getOrNull()
-        } else null
+        }
     }
 
-    val isVideo = (localUri != null && localIsVideo) || videoTempFile != null
-    val isAudio = !isVideo && ((localUri != null && localIsAudio) || audioTempFile != null)
+    val isVideo = (localUri != null && localIsVideo) || expectRemoteVideo
+    val isAudio = !isVideo && ((localUri != null && localIsAudio) || expectRemoteAudio)
 
     BoxWithConstraints(
         modifier = modifier
@@ -280,13 +337,23 @@ fun StoryMediaRenderer(
         // 1. Base visual layer (Video, Audio Card, Photo, or Emerald Text Card)
         when {
             isVideo -> {
-                StoryVideoSurface(
-                    videoUri = localUri,
-                    videoFile = videoTempFile,
-                    cropMode = cropMode,
-                    rotationDegrees = rotationDegrees,
-                    modifier = Modifier.fillMaxSize()
-                )
+                if (localUri == null && videoTempFile == null) {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(color = EmeraldBright)
+                    }
+                } else {
+                    StoryVideoSurface(
+                        videoUri = localUri,
+                        videoFile = videoTempFile,
+                        cropMode = cropMode,
+                        rotationDegrees = rotationDegrees,
+                        isPaused = isVideoPaused,
+                        loopPlayback = loopVideo,
+                        onVideoPrepared = onVideoPrepared,
+                        onVideoCompleted = onVideoCompleted,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
             }
             isAudio -> {
                 StoryAudioPlayerLayer(
@@ -460,25 +527,34 @@ fun StoryMediaRenderer(
             }
         }
 
-        // 5. Text Overlay layer (Aa)
+        // 5. Text Overlay layer (Aa) — free 2D positioning anywhere on Story
         if (overlayText.isNotBlank()) {
-            val clampedY = overlayYFraction.coerceIn(0.16f, 0.84f)
+            val clampedX = overlayXFraction.coerceIn(0.08f, 0.92f)
+            val clampedY = overlayYFraction.coerceIn(0.08f, 0.92f)
+            val offsetXPx = ((clampedX - 0.5f) * boxWidthPx).roundToInt()
             val offsetYPx = ((clampedY - 0.5f) * boxHeightPx).roundToInt()
+            val latestX by rememberUpdatedState(overlayXFraction)
+            val latestY by rememberUpdatedState(overlayYFraction)
+            val latestOnPosChange by rememberUpdatedState(onOverlayPositionChange)
+            val latestOnTap by rememberUpdatedState(onOverlayTap)
             Box(
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .offset { IntOffset(0, offsetYPx) }
-                    .padding(horizontal = 24.dp)
+                    .offset { IntOffset(offsetXPx, offsetYPx) }
+                    .widthIn(max = 290.dp)
+                    .padding(horizontal = 12.dp)
                     .then(
                         if (interactiveOverlays) {
-                            Modifier.pointerInput(boxHeightPx) {
-                                detectDragGestures { change, dragAmount ->
-                                    change.consume()
-                                    val nextY = (overlayYFraction + dragAmount.y / boxHeightPx)
-                                        .coerceIn(0.16f, 0.84f)
-                                    onOverlayYChange(nextY)
+                            Modifier
+                                .pointerInput(boxWidthPx, boxHeightPx) {
+                                    detectDragGestures { change, dragAmount ->
+                                        change.consume()
+                                        val nextX = (latestX + dragAmount.x / boxWidthPx).coerceIn(0.08f, 0.92f)
+                                        val nextY = (latestY + dragAmount.y / boxHeightPx).coerceIn(0.08f, 0.92f)
+                                        latestOnPosChange(nextX, nextY)
+                                    }
                                 }
-                            }
+                                .clickable { latestOnTap() }
                         } else {
                             Modifier
                         }
@@ -486,7 +562,7 @@ fun StoryMediaRenderer(
             ) {
                 Surface(
                     shape = RoundedCornerShape(14.dp),
-                    color = Color.Black.copy(alpha = 0.42f)
+                    color = Color.Black.copy(alpha = 0.46f)
                 ) {
                     Text(
                         text = overlayText,
@@ -519,15 +595,23 @@ private fun StoryVideoSurface(
     videoFile: File?,
     cropMode: String,
     rotationDegrees: Int,
+    isPaused: Boolean = false,
+    loopPlayback: Boolean = false,
+    onVideoPrepared: (Long) -> Unit = {},
+    onVideoCompleted: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
-    val context = LocalContext.current
     var mediaPlayer by remember(videoUri, videoFile) { mutableStateOf<MediaPlayer?>(null) }
+    var isPrepared by remember(videoUri, videoFile) { mutableStateOf(false) }
     var videoWidth by remember(videoUri, videoFile) { mutableIntStateOf(0) }
     var videoHeight by remember(videoUri, videoFile) { mutableIntStateOf(0) }
     var viewWidth by remember { mutableIntStateOf(0) }
     var viewHeight by remember { mutableIntStateOf(0) }
     var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
+    val latestIsPaused by rememberUpdatedState(isPaused)
+    val latestLoopPlayback by rememberUpdatedState(loopPlayback)
+    val latestOnPrepared by rememberUpdatedState(onVideoPrepared)
+    val latestOnCompleted by rememberUpdatedState(onVideoCompleted)
 
     fun applyTransformMatrix(tv: TextureView?) {
         if (tv == null || viewWidth <= 0 || viewHeight <= 0 || videoWidth <= 0 || videoHeight <= 0) return
@@ -569,8 +653,22 @@ private fun StoryVideoSurface(
         applyTransformMatrix(textureViewRef)
     }
 
+    LaunchedEffect(mediaPlayer, isPrepared, isPaused, loopPlayback) {
+        val mp = mediaPlayer ?: return@LaunchedEffect
+        if (!isPrepared) return@LaunchedEffect
+        runCatching {
+            mp.isLooping = loopPlayback
+            if (isPaused) {
+                if (mp.isPlaying) mp.pause()
+            } else {
+                if (!mp.isPlaying) mp.start()
+            }
+        }
+    }
+
     DisposableEffect(videoUri, videoFile) {
         onDispose {
+            isPrepared = false
             runCatching {
                 mediaPlayer?.stop()
                 mediaPlayer?.release()
@@ -590,6 +688,7 @@ private fun StoryVideoSurface(
                         viewHeight = height
                         val surface = Surface(st)
                         val player = MediaPlayer()
+                        isPrepared = false
                         runCatching {
                             when {
                                 videoUri != null -> player.setDataSource(ctx, videoUri)
@@ -597,14 +696,26 @@ private fun StoryVideoSurface(
                                 else -> return@runCatching
                             }
                             player.setSurface(surface)
-                            player.isLooping = true
+                            player.isLooping = latestLoopPlayback
                             player.setOnVideoSizeChangedListener { _, w, h ->
                                 videoWidth = w
                                 videoHeight = h
                                 applyTransformMatrix(this@apply)
                             }
                             player.setOnPreparedListener { mp ->
-                                mp.start()
+                                isPrepared = true
+                                val durMs = runCatching { mp.duration.toLong() }.getOrDefault(0L)
+                                    .coerceAtLeast(1000L)
+                                mp.isLooping = latestLoopPlayback
+                                latestOnPrepared(durMs)
+                                if (!latestIsPaused) {
+                                    mp.start()
+                                }
+                            }
+                            player.setOnCompletionListener {
+                                if (!latestLoopPlayback) {
+                                    latestOnCompleted()
+                                }
                             }
                             player.prepareAsync()
                             mediaPlayer = player
@@ -620,6 +731,7 @@ private fun StoryVideoSurface(
                     }
 
                     override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                        isPrepared = false
                         runCatching {
                             mediaPlayer?.stop()
                             mediaPlayer?.release()
@@ -797,6 +909,7 @@ fun StoryEditorScreen(
         overlayText: String,
         overlayColorHex: Long,
         overlayYFraction: Float,
+        overlayXFraction: Float,
         stickersJson: String,
         drawingJson: String,
         cropMode: String,
@@ -831,6 +944,7 @@ fun StoryEditorScreen(
     var overlayFont by remember { mutableStateOf(StoryFontStyle.NOTO_NASTALIQ) }
     var overlayColorHex by remember { mutableStateOf(0xFFFFFFFFL) }
     var overlayYFraction by remember { mutableFloatStateOf(0.5f) }
+    var overlayXFraction by remember { mutableFloatStateOf(0.5f) }
 
     var cropMode by remember { mutableStateOf("crop") }
     var rotationDegrees by remember { mutableIntStateOf(0) }
@@ -903,6 +1017,7 @@ fun StoryEditorScreen(
                 overlayText = overlayText,
                 overlayColorHex = overlayColorHex,
                 overlayYFraction = overlayYFraction,
+                overlayXFraction = overlayXFraction,
                 stickers = stickers,
                 strokes = strokes,
                 activeStroke = if (activeDrawPoints.isNotEmpty()) {
@@ -911,7 +1026,16 @@ fun StoryEditorScreen(
                 cropMode = cropMode,
                 rotationDegrees = rotationDegrees,
                 interactiveOverlays = activeTool != EditorToolMode.DRAW,
-                onOverlayYChange = { overlayYFraction = it },
+                loopVideo = true,
+                onOverlayPositionChange = { nx, ny ->
+                    overlayXFraction = nx
+                    overlayYFraction = ny
+                },
+                onOverlayTap = {
+                    if (activeTool == EditorToolMode.NONE) {
+                        activeTool = EditorToolMode.TEXT
+                    }
+                },
                 onStickerMove = { id, nx, ny ->
                     val idx = stickers.indexOfFirst { it.id == id }
                     if (idx >= 0) {
@@ -1327,6 +1451,12 @@ fun StoryEditorScreen(
                                         )
                                     }
                                 }
+                                Text(
+                                    text = "Font Style",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MintOnlineGlow,
+                                    fontWeight = FontWeight.SemiBold
+                                )
                                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     items(StoryFontStyle.entries, key = { it.key }) { style ->
                                         val selected = style == overlayFont
@@ -1343,7 +1473,52 @@ fun StoryEditorScreen(
                                                 selectedContainerColor = EmeraldMid,
                                                 selectedLabelColor = Color.White,
                                                 labelColor = Color.White.copy(alpha = 0.85f)
-                                            )
+                                            ),
+                                            modifier = Modifier.testTag("story_font_chip_${style.key}")
+                                        )
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "Text Position",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MintOnlineGlow,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = "Drag anywhere on preview",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color.White.copy(alpha = 0.7f)
+                                    )
+                                }
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    val positionPresets = listOf(
+                                        Triple("Top", 0.5f, 0.16f),
+                                        Triple("Center", 0.5f, 0.5f),
+                                        Triple("Bottom", 0.5f, 0.78f),
+                                        Triple("Top-Left", 0.28f, 0.22f),
+                                        Triple("Bottom-Right", 0.72f, 0.76f)
+                                    )
+                                    items(positionPresets, key = { it.first }) { (label, px, py) ->
+                                        val isCurrent = kotlin.math.abs(overlayXFraction - px) < 0.08f &&
+                                            kotlin.math.abs(overlayYFraction - py) < 0.08f
+                                        FilterChip(
+                                            selected = isCurrent,
+                                            onClick = {
+                                                overlayXFraction = px
+                                                overlayYFraction = py
+                                            },
+                                            label = { Text(label) },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = EmeraldMid,
+                                                selectedLabelColor = Color.White,
+                                                labelColor = Color.White.copy(alpha = 0.85f)
+                                            ),
+                                            modifier = Modifier.testTag("story_text_pos_${label.lowercase()}")
                                         )
                                     }
                                 }
@@ -1602,6 +1777,7 @@ fun StoryEditorScreen(
                                 overlayText,
                                 overlayColorHex,
                                 overlayYFraction,
+                                overlayXFraction,
                                 StoryOverlayCodec.encodeStickers(stickers),
                                 StoryOverlayCodec.encodeStrokes(strokes),
                                 cropMode,
@@ -1666,6 +1842,7 @@ private fun EditorCircleIconButton(
 @Composable
 fun StoryViewerScreen(
     stories: List<StoryItem>,
+    allStoryGroups: List<List<StoryItem>> = emptyList(),
     currentUserId: String,
     currentUsername: String = "",
     observeStoryViews: (String) -> Flow<List<StoryViewRecord>>,
@@ -1674,6 +1851,7 @@ fun StoryViewerScreen(
     onSendReaction: (StoryItem, String) -> Unit,
     onSendReply: (StoryItem, String) -> Unit,
     onDeleteStory: (StoryItem) -> Unit,
+    onSelectAuthorKey: (String) -> Unit = {},
     onDismiss: () -> Unit
 ) {
     if (stories.isEmpty()) {
@@ -1685,7 +1863,8 @@ fun StoryViewerScreen(
         onDismiss()
     }
 
-    var currentIndex by remember(stories.firstOrNull()?.userId) { mutableIntStateOf(0) }
+    val currentAuthorKey = stories.first().let { it.userId.ifBlank { it.authorUsername } }
+    var currentIndex by remember(currentAuthorKey) { mutableIntStateOf(0) }
     val safeIndex = currentIndex.coerceIn(0, stories.lastIndex)
     val story = stories[safeIndex]
     val isOwner = (currentUserId.isNotBlank() && story.userId == currentUserId) ||
@@ -1695,6 +1874,57 @@ fun StoryViewerScreen(
     var showViewsSheet by remember { mutableStateOf(false) }
     var isHoldPaused by remember { mutableStateOf(false) }
     var progressFraction by remember(story.id) { mutableFloatStateOf(0f) }
+    var actualVideoDurationMs by remember(story.id) { mutableLongStateOf(0L) }
+
+    val resolvedGroups = remember(allStoryGroups, stories) {
+        if (allStoryGroups.isNotEmpty()) allStoryGroups else listOf(stories)
+    }
+    val currentGroupPos = remember(resolvedGroups, currentAuthorKey) {
+        resolvedGroups.indexOfFirst { group ->
+            val first = group.firstOrNull() ?: return@indexOfFirst false
+            first.userId == currentAuthorKey ||
+                first.authorUsername.equals(currentAuthorKey, ignoreCase = true) ||
+                first.userId.ifBlank { first.authorUsername } == currentAuthorKey
+        }
+    }
+    val nextAuthorGroups = remember(resolvedGroups, currentGroupPos) {
+        if (currentGroupPos >= 0) resolvedGroups.drop(currentGroupPos + 1) else emptyList()
+    }
+    val prevAuthorGroup = remember(resolvedGroups, currentGroupPos) {
+        if (currentGroupPos > 0) resolvedGroups[currentGroupPos - 1] else null
+    }
+    val remainingSlidesInGroup = remember(stories, safeIndex) {
+        if (safeIndex < stories.lastIndex) stories.subList(safeIndex + 1, stories.size) else emptyList()
+    }
+
+    fun advanceToNextStory() {
+        if (safeIndex < stories.lastIndex) {
+            currentIndex = safeIndex + 1
+            progressFraction = 0f
+        } else {
+            val nextGroup = nextAuthorGroups.firstOrNull()
+            val nextKey = nextGroup?.firstOrNull()?.let { it.userId.ifBlank { it.authorUsername } }
+            if (!nextKey.isNullOrBlank()) {
+                onSelectAuthorKey(nextKey)
+            } else {
+                onDismiss()
+            }
+        }
+    }
+
+    fun stepToPreviousStory() {
+        if (safeIndex > 0) {
+            currentIndex = safeIndex - 1
+            progressFraction = 0f
+        } else {
+            val prevKey = prevAuthorGroup?.firstOrNull()?.let { it.userId.ifBlank { it.authorUsername } }
+            if (!prevKey.isNullOrBlank()) {
+                onSelectAuthorKey(prevKey)
+            } else {
+                progressFraction = 0f
+            }
+        }
+    }
 
     val viewsList by remember(story.id) {
         observeStoryViews(story.id)
@@ -1716,13 +1946,23 @@ fun StoryViewerScreen(
         onStoryViewed(story)
     }
 
-    // Auto-advance timer (pauses while typing, viewing sheet, or press-holding)
+    val isVideoStory = story.mediaType == "video" || story.mediaData.startsWith("data:video")
+    val isAudioStory = !isVideoStory && (story.mediaType == "audio" || story.mediaData.startsWith("data:audio"))
+
+    // Auto-advance timer (pauses while typing, viewing sheet, press-holding, or waiting for video duration)
     val shouldPause = isHoldPaused || showViewsSheet || replyText.isNotEmpty()
-    LaunchedEffect(story.id, shouldPause, stories.size) {
+    LaunchedEffect(story.id, shouldPause, stories.size, actualVideoDurationMs, resolvedGroups.size) {
         if (shouldPause) return@LaunchedEffect
+        if (isVideoStory && actualVideoDurationMs <= 0L) {
+            // Wait up to 4s for MediaPlayer.onPrepared to report real video duration before fallback ticking
+            delay(4_000L)
+            if (actualVideoDurationMs <= 0L) {
+                actualVideoDurationMs = 15_000L
+            }
+        }
         val totalDurationMs = when {
-            story.mediaType == "audio" || story.mediaData.startsWith("data:audio") -> 15_000L
-            story.mediaType == "video" || story.mediaData.startsWith("data:video") -> 10_000L
+            isVideoStory -> actualVideoDurationMs.coerceAtLeast(1_000L) + 300L
+            isAudioStory -> 15_000L
             else -> 6_000L
         }
         val stepMs = 50L
@@ -1730,12 +1970,7 @@ fun StoryViewerScreen(
             delay(stepMs)
             progressFraction = min(1f, progressFraction + stepMs.toFloat() / totalDurationMs.toFloat())
         }
-        if (safeIndex < stories.lastIndex) {
-            currentIndex = safeIndex + 1
-            progressFraction = 0f
-        } else {
-            onDismiss()
-        }
+        advanceToNextStory()
     }
 
     val postedAgoLabel = remember(story.createdAtMs) {
@@ -1765,11 +2000,25 @@ fun StoryViewerScreen(
             overlayText = story.overlayText,
             overlayColorHex = story.overlayColorHex,
             overlayYFraction = story.overlayYFraction.toFloat(),
+            overlayXFraction = story.overlayXFraction.toFloat(),
             stickers = stickers,
             strokes = strokes,
             cropMode = story.cropMode,
             rotationDegrees = story.rotationDegrees.toInt(),
             interactiveOverlays = false,
+            isVideoPaused = shouldPause,
+            loopVideo = false,
+            onVideoPrepared = { durationMs ->
+                if (durationMs > 0L) {
+                    actualVideoDurationMs = durationMs
+                }
+            },
+            onVideoCompleted = {
+                if (!shouldPause) {
+                    progressFraction = 1f
+                    advanceToNextStory()
+                }
+            },
             modifier = Modifier.fillMaxSize()
         )
 
@@ -1777,7 +2026,7 @@ fun StoryViewerScreen(
         Row(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(safeIndex, stories.size) {
+                .pointerInput(safeIndex, stories.size, currentAuthorKey, resolvedGroups.size) {
                     detectTapGestures(
                         onPress = {
                             isHoldPaused = true
@@ -1787,19 +2036,9 @@ fun StoryViewerScreen(
                         onTap = { offset ->
                             val w = size.width.toFloat().coerceAtLeast(1f)
                             if (offset.x < w * 0.35f) {
-                                if (safeIndex > 0) {
-                                    currentIndex = safeIndex - 1
-                                    progressFraction = 0f
-                                } else {
-                                    progressFraction = 0f
-                                }
+                                stepToPreviousStory()
                             } else {
-                                if (safeIndex < stories.lastIndex) {
-                                    currentIndex = safeIndex + 1
-                                    progressFraction = 0f
-                                } else {
-                                    onDismiss()
-                                }
+                                advanceToNextStory()
                             }
                         }
                     )
@@ -1946,6 +2185,101 @@ fun StoryViewerScreen(
                         .padding(horizontal = 8.dp)
                         .testTag("story_viewer_caption")
                 )
+            }
+
+            if (remainingSlidesInGroup.isNotEmpty() || nextAuthorGroups.isNotEmpty()) {
+                LazyRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("story_up_next_strip"),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    item(key = "up_next_label") {
+                        Text(
+                            text = "Up Next",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MintOnlineGlow,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(end = 2.dp)
+                        )
+                    }
+                    if (remainingSlidesInGroup.isNotEmpty()) {
+                        val nextSlideIdx = safeIndex + 1
+                        val nextSlide = remainingSlidesInGroup.first()
+                        item(key = "next_slide_${nextSlide.id}") {
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = Color.Black.copy(alpha = 0.56f),
+                                border = BorderStroke(1.dp, EmeraldBright.copy(alpha = 0.7f)),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .clickable {
+                                        currentIndex = nextSlideIdx
+                                        progressFraction = 0f
+                                    }
+                                    .testTag("story_next_slide_chip")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    AvatarCircle(
+                                        name = nextSlide.authorName,
+                                        photoData = nextSlide.authorPhotoData,
+                                        hasStoryRing = true,
+                                        size = 24.dp
+                                    )
+                                    Text(
+                                        text = "Next (${remainingSlidesInGroup.size})",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color.White,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    items(
+                        items = nextAuthorGroups,
+                        key = { grp -> grp.firstOrNull()?.let { it.userId.ifBlank { it.authorUsername } } ?: grp.hashCode().toString() }
+                    ) { grp ->
+                        val head = grp.firstOrNull() ?: return@items
+                        val targetKey = head.userId.ifBlank { head.authorUsername }
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = Color.Black.copy(alpha = 0.48f),
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.24f)),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(18.dp))
+                                .clickable { onSelectAuthorKey(targetKey) }
+                                .testTag("story_next_author_${head.authorUsername}")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                AvatarCircle(
+                                    name = head.authorName,
+                                    photoData = head.authorPhotoData,
+                                    hasStoryRing = true,
+                                    size = 24.dp
+                                )
+                                Text(
+                                    text = if (grp.size > 1) "${head.authorName.substringBefore(" ")} (${grp.size})" else head.authorName.substringBefore(" "),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
             }
 
             if (isOwner) {

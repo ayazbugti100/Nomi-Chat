@@ -103,7 +103,7 @@ open class NetworkConnectivityObserver(
                 transportLabel = label,
                 wifiConnected = wifiUp,
                 mobileDataConnected = mobileUp,
-                hasValidatedInternet = validated || anyTransport
+                hasValidatedInternet = validated
             )
         } catch (_: SecurityException) {
             NetworkStatus(isConnected = true, transportLabel = "Online", hasValidatedInternet = true)
@@ -121,6 +121,7 @@ open class NetworkConnectivityObserver(
     open suspend fun verifyInternetAccess(): Boolean {
         val status = currentStatus()
         if (!status.isConnected) return false
+        if (status.wifiConnected && status.hasValidatedInternet) return true
         val probe = internetReachabilityProbe
         if (probe != null) {
             return runCatching { probe() }.getOrDefault(false)

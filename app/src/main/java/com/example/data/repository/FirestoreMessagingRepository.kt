@@ -677,6 +677,7 @@ class FirestoreMessagingRepository(
                                     put("overlayText", doc.getString("overlayText").orEmpty())
                                     put("overlayColorHex", doc.get("overlayColorHex").asSafeLong(0xFFFFFFFFL))
                                     put("overlayYFraction", (doc.get("overlayYFraction") as? Number)?.toDouble() ?: 0.5)
+                                    put("overlayXFraction", (doc.get("overlayXFraction") as? Number)?.toDouble() ?: 0.5)
                                     put("stickersJson", doc.getString("stickersJson").orEmpty())
                                     put("drawingJson", doc.getString("drawingJson").orEmpty())
                                     put("cropMode", doc.getString("cropMode").orEmpty().ifBlank { "crop" })

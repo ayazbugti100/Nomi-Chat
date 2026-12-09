@@ -104,6 +104,7 @@ import com.example.data.network.NetworkConnectivityObserver
 import com.example.data.preferences.UserAppPreferences
 import com.example.data.preferences.UserPreferencesRepository
 import com.example.data.repository.FirestoreMessagingRepository
+import com.example.data.repository.FirestoreViewTrackerRepository
 import com.example.data.repository.NomiChatRepository
 import com.example.data.security.PendingAuthCredentials
 import com.example.data.websocket.NeonWebSocketManager
@@ -343,7 +344,8 @@ fun AppNavigation(
                             preferredUsername = activeUsername,
                             preferredDob = prefs?.preferredDob.orEmpty().ifBlank { "2000-01-01" },
                             legacyUid = activeUserId,
-                            messagingRepo = FirestoreMessagingRepository(appContext)
+                            messagingRepo = FirestoreMessagingRepository(appContext),
+                            viewTrackerRepo = FirestoreViewTrackerRepository(appContext)
                         )
                     }
                     if (promoted is NomiChatRepository.UsernameAuthResult.Success) {
@@ -419,7 +421,8 @@ fun AppNavigation(
                         preferredUsername = prefs?.preferredUsername.orEmpty(),
                         preferredDob = prefs?.preferredDob.orEmpty().ifBlank { "2000-01-01" },
                         legacyUid = fbInfo.legacyUid,
-                        messagingRepo = FirestoreMessagingRepository(appContext)
+                        messagingRepo = FirestoreMessagingRepository(appContext),
+                        viewTrackerRepo = FirestoreViewTrackerRepository(appContext)
                     )
                 }
                 when (restored) {
@@ -571,7 +574,8 @@ fun AppNavigation(
                                 preferredUsername = prefs.preferredUsername,
                                 preferredDob = prefs.preferredDob.ifBlank { "2000-01-01" },
                                 legacyUid = accountInfo.legacyUid,
-                                messagingRepo = FirestoreMessagingRepository(appContext)
+                                messagingRepo = FirestoreMessagingRepository(appContext),
+                                viewTrackerRepo = FirestoreViewTrackerRepository(appContext)
                             )
                         }
                         when (authResult) {
@@ -869,6 +873,9 @@ private fun NomiChatMainShell(
                 it.authorUsername.equals(key, ignoreCase = true) ||
                 it.userId.ifBlank { it.authorUsername } == key
         }
+    }
+    val orderedStoryGroups = remember(activeStories) {
+        activeStories.groupBy { it.userId.ifBlank { it.authorUsername } }.values.toList()
     }
     val avatarPreviewThread = avatarPreviewThreadId?.let { id ->
         lookupThreads.firstOrNull { it.id == id }?.takeIf { !it.isBanned }
@@ -1223,8 +1230,11 @@ private fun NomiChatMainShell(
                                                         displayName = accountInfo.displayName,
                                                         email = accountInfo.email,
                                                         emailVerified = accountInfo.emailVerified,
-                                                        preferredUsername = prefs.preferredUsername,
-                                                        preferredDob = prefs.preferredDob.ifBlank { "2000-01-01" }
+                                                        preferredUsername = profile?.username?.takeIf { it.isNotBlank() } ?: prefs.preferredUsername,
+                                                        preferredDob = profile?.dob?.takeIf { it.isNotBlank() } ?: prefs.preferredDob.ifBlank { "2000-01-01" },
+                                                        legacyUid = profile?.userId.orEmpty(),
+                                                        messagingRepo = FirestoreMessagingRepository(context),
+                                                        viewTrackerRepo = FirestoreViewTrackerRepository(context)
                                                     )
                                                 }
                                                 if (authResult is NomiChatRepository.UsernameAuthResult.Success) {
@@ -1234,6 +1244,7 @@ private fun NomiChatMainShell(
                                                         email = authResult.email.ifBlank { accountInfo.email },
                                                         emailVerified = authResult.emailVerified || accountInfo.emailVerified
                                                     )
+                                                    viewModel.reconnectCloudSync()
                                                     onShowGlobalPopup("Cloud Sync connected!")
                                                 } else if (authResult is NomiChatRepository.UsernameAuthResult.Error) {
                                                     onShowGlobalPopup(authResult.message)
@@ -1348,7 +1359,7 @@ private fun NomiChatMainShell(
                     pendingStoryMediaUriString = null
                     storyErrorMessage = null
                 },
-                onPostStory = { uri, caption, storyFont, musicTag, overlayText, overlayColorHex, overlayYFraction, stickersJson, drawingJson, cropMode, rotationDegrees ->
+                onPostStory = { uri, caption, storyFont, musicTag, overlayText, overlayColorHex, overlayYFraction, overlayXFraction, stickersJson, drawingJson, cropMode, rotationDegrees ->
                     storyErrorMessage = null
                     viewModel.postRichStory(
                         context = context,
@@ -1359,6 +1370,7 @@ private fun NomiChatMainShell(
                         overlayText = overlayText,
                         overlayColorHex = overlayColorHex,
                         overlayYFraction = overlayYFraction,
+                        overlayXFraction = overlayXFraction,
                         stickersJson = stickersJson,
                         drawingJson = drawingJson,
                         cropMode = cropMode,
@@ -1375,6 +1387,7 @@ private fun NomiChatMainShell(
         } else if (activeStoryAuthorKey != null && activeStoryGroup.isNotEmpty()) {
             StoryViewerScreen(
                 stories = activeStoryGroup,
+                allStoryGroups = orderedStoryGroups,
                 currentUserId = profile?.userId.orEmpty(),
                 currentUsername = profile?.username.orEmpty(),
                 observeStoryViews = viewModel::observeStoryViews,
@@ -1383,6 +1396,7 @@ private fun NomiChatMainShell(
                 onSendReaction = viewModel::sendStoryReaction,
                 onSendReply = viewModel::replyToStory,
                 onDeleteStory = viewModel::deleteStory,
+                onSelectAuthorKey = { nextKey -> activeStoryAuthorKey = nextKey },
                 onDismiss = { activeStoryAuthorKey = null }
             )
         }

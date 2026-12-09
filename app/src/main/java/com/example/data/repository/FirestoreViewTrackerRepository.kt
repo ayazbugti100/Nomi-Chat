@@ -15,6 +15,13 @@ import kotlinx.coroutines.tasks.await
 
 private const val TAG = "FirestoreViewTracker"
 
+sealed interface PublicHandleLookupResult {
+    data class Found(val data: Map<String, Any>) : PublicHandleLookupResult
+    data object NotFound : PublicHandleLookupResult
+    data class Unauthenticated(val message: String) : PublicHandleLookupResult
+    data class Error(val message: String) : PublicHandleLookupResult
+}
+
 class FirestoreViewTrackerRepository(
     private val context: Context
 ) {
@@ -67,16 +74,64 @@ class FirestoreViewTrackerRepository(
         }
     }
 
-    suspend fun resolvePublicHandle(username: String): Map<String, Any>? {
+    suspend fun resolvePublicHandleDetailed(username: String): PublicHandleLookupResult {
         val cleanHandle = username.trim().lowercase().removePrefix("@")
-        if (cleanHandle.isBlank()) return null
-        val fs = firestore ?: return null
+        if (cleanHandle.isBlank()) return PublicHandleLookupResult.NotFound
+        val authUid = currentAuthUid
+        if (authUid.isNullOrBlank()) {
+            return PublicHandleLookupResult.Unauthenticated("Connect Google Sync to look up cloud usernames.")
+        }
+        val fs = firestore ?: return PublicHandleLookupResult.Error("Cloud database unavailable.")
+        return try {
+            val snap = fs.collection("public_handles").document(cleanHandle).get().await()
+            val data = snap.data
+            if (snap.exists() && data != null) {
+                PublicHandleLookupResult.Found(data)
+            } else {
+                PublicHandleLookupResult.NotFound
+            }
+        } catch (t: Throwable) {
+            val code = (t as? com.google.firebase.firestore.FirebaseFirestoreException)?.code
+            if (code == com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED ||
+                code == com.google.firebase.firestore.FirebaseFirestoreException.Code.UNAUTHENTICATED) {
+                PublicHandleLookupResult.Unauthenticated("Connect Google Sync to look up cloud usernames.")
+            } else {
+                FirestoreProvider.handleFirestoreError(t, "resolvePublicHandleDetailed", "public_handles/$cleanHandle")
+                PublicHandleLookupResult.Error(t.localizedMessage ?: "Network error looking up username.")
+            }
+        }
+    }
+
+    suspend fun resolvePublicHandle(username: String): Map<String, Any>? {
+        return (resolvePublicHandleDetailed(username) as? PublicHandleLookupResult.Found)?.data
+    }
+
+    suspend fun isPublicHandleTakenByOther(username: String, selfAuthUid: String): Boolean {
+        val cleanHandle = username.trim().lowercase().removePrefix("@")
+        if (cleanHandle.isBlank()) return false
+        val fs = firestore ?: return false
         return runCatching {
             val snap = fs.collection("public_handles").document(cleanHandle).get().await()
-            snap.data
+            if (!snap.exists()) return@runCatching false
+            val ownerUid = snap.getString("authUid").orEmpty()
+            ownerUid.isNotBlank() && ownerUid != selfAuthUid
+        }.getOrDefault(false)
+    }
+
+    suspend fun deletePublicHandle(username: String) {
+        val uid = currentAuthUid ?: return
+        val cleanHandle = username.trim().lowercase().removePrefix("@")
+        if (cleanHandle.isBlank()) return
+        val fs = firestore ?: return
+        runCatching {
+            val docRef = fs.collection("public_handles").document(cleanHandle)
+            val snap = docRef.get().await()
+            if (snap.exists() && snap.getString("authUid") == uid) {
+                docRef.delete().await()
+            }
         }.onFailure { err ->
-            FirestoreProvider.handleFirestoreError(err, "resolvePublicHandle", "public_handles/$cleanHandle")
-        }.getOrNull()
+            FirestoreProvider.handleFirestoreError(err, "deletePublicHandle", "public_handles/$cleanHandle")
+        }
     }
 
     suspend fun recordViewEvent(
